@@ -69,6 +69,28 @@ def get_industry_map() -> dict:
     return out
 
 
+# ── 凍結的產業分類（研究腳本用）──────────────────────────────────────────────
+# 研究腳本要可重現，產業分類就不能每次即時下載：`price_snapshot.Snapshot.activate()`
+# 會把快照裡的那一份設進來，之後本行程所有用到產業分類的地方（同業中位數、
+# 強勢族群、單檔同業對照）都改用它。**App 從不呼叫 freeze_industry_map()**，
+# 所以 App 的行為不變：`industry_map()` 就等於 `get_industry_map()`。
+# ⚠️ 凍結的只有**分類**。`industry_pe()` 與 `industry_gross_margin()` 的中位數表
+#    仍是今天的官方資料（而且有 st.cache_data），研究腳本不可以用它們；
+#    回測要用 `pe_medians()` 餵當天的 point-in-time 數字。
+_FROZEN_INDUSTRY = None
+
+
+def freeze_industry_map(mapping):
+    """固定本行程使用的產業分類；傳 None 解除。"""
+    global _FROZEN_INDUSTRY
+    _FROZEN_INDUSTRY = dict(mapping) if mapping is not None else None
+
+
+def industry_map() -> dict:
+    """目前生效的產業分類：有凍結版本就用它，否則即時抓（`get_industry_map`）。"""
+    return _FROZEN_INDUSTRY if _FROZEN_INDUSTRY is not None else get_industry_map()
+
+
 # 全市場（上市 1085 + 上櫃 891）約 1976 檔，批次財報約 1967 檔。
 # 少於這個數字幾乎一定是某一邊的端點瞬斷，只拿到半套。
 _MIN_FULL_MARKET = 1500
@@ -110,7 +132,7 @@ def _median_by_industry(value_by_code, min_n=None) -> dict:
     決定的「同業水準」。
     """
     min_n = PEER_MIN_N if min_n is None else min_n
-    ind = get_industry_map()
+    ind = industry_map()
     buckets = {}
     for code, v in value_by_code.items():
         meta = ind.get(code)
@@ -133,7 +155,7 @@ def _peer_of(stock_id, value, table, mode) -> dict:
     """
     if not stock_id:
         return {}
-    meta = get_industry_map().get(str(stock_id))
+    meta = industry_map().get(str(stock_id))
     if not meta:
         return {}
     row = table.get(meta["name"])
@@ -259,7 +281,7 @@ def analyse_sectors(rows, min_members=4):
       / median_trend（族群趨勢結構分中位數）/ members（成員 rows）
     依 mom 由高到低排序 —— 越前面代表族群越強勢。
     """
-    ind = get_industry_map()
+    ind = industry_map()
     buckets = {}
     for r in rows:
         meta = ind.get(r.get("stock_id"))

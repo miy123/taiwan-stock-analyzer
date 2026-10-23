@@ -120,7 +120,11 @@ def pit_universe(enriched, date, min_history, min_turnover, top_n):
 
 def listed_pool(pool=0):
     """
-    下載用的候選池。`pool<=0` ＝全部上市。
+    今天的上市清單，依今天的成交金額排序。`pool<=0` ＝全部上市。
+
+    ⚠️ 2026-10：研究腳本**不再直接呼叫它**，改用 `price_snapshot.Snapshot.pool()`
+    —— 也就是建立價格快照那天存下來的這份清單，否則清單每天在變，結果無法重現。
+    現在只有 `build_price_snapshot.py`（經由 `price_snapshot.build`）會用到它。
 
     ⚠️ 這一步仍然用今天的快照（拿不到歷史上市清單），所以**池子開越大、
     前視偏誤越小**；真正決定每期可投資範圍的是 `pit_universe()`。

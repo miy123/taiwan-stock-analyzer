@@ -21,8 +21,8 @@ from collections import defaultdict
 
 import numpy as np
 
-from services.universe import download_history_bulk
-from services.backtest_stats import t_newey_west, listed_pool
+from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
+from services.backtest_stats import t_newey_west
 from services.technical import calculate_indicators, calculate_horizon_scores
 
 MIN_HISTORY = 260
@@ -50,12 +50,17 @@ def main():
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--pool", type=int, default=0)      # 0 ＝全部上市
     ap.add_argument("--years", type=float, default=3.0)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
     print(f"設定: 前{args.stocks}檔流動股 / 每{args.every}交易日取樣 / 近{args.years}年\n")
-    print("① 下載歷史資料…")
-    codes = listed_pool(args.pool)
-    frames = download_history_bulk(codes, period="5y", chunk=120)
+    print("① 讀取價格快照…")
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    codes = snap.pool(args.pool)
+    frames = snap.history(codes, period="5y")
 
     enriched = {}
     for c, d in frames.items():

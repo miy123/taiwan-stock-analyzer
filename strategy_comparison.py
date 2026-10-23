@@ -32,17 +32,19 @@ from collections import defaultdict
 
 import numpy as np
 
-from services.universe import download_history_bulk
+from services.price_snapshot import (
+    open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
+)
 from services.technical import calculate_indicators
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS, BUY_BAR
 from services.potential import calculate_potential_score
-from services.histdata import build_eps_timeline, pe_from_timeline, CACHE_DIR
+from services.histdata import build_eps_timeline, pe_from_timeline, cached_dates
 from services.strategies import STRATEGIES, select
 from services.limit_up import streaks_from_closes, MAX_DAYS_AGO, MIN_STREAK
-from services.sector import pe_medians, rel_pe_pct, get_industry_map
+from services.sector import pe_medians, rel_pe_pct
 from services.strategies import PE_DISCOUNT_PCT
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe, listed_pool,
+    t_stat, t_newey_west, nonoverlap, pit_universe,
 )
 from itertools import combinations
 
@@ -79,8 +81,8 @@ def _limit_up_at(d, pos):
 
 def main():
     ap = argparse.ArgumentParser()
-    # --pool  下載幾檔（0 ＝ 全部上市）。這一步用的是**今天**的成交金額排序，
-    #         所以池子開越大、前視偏誤越小；預設全抓。
+    # --pool  用幾檔（0 ＝ 全部上市）。清單與排序是**建立價格快照那天**的，
+    #         所以池子開越大、前視偏誤越小；預設全用。
     # --stocks 每個換股日實際可投資幾檔，改由**當日**流動性排序決定（見下方）。
     ap.add_argument("--pool", type=int, default=0)
     ap.add_argument("--stocks", type=int, default=400)
@@ -89,17 +91,24 @@ def main():
     # ⚠️ 理由：修正重疊視窗（Newey-West）之後標準誤變大，3 年的樣本讓每個
     #    正向策略的 t 都掉到 1.6 以下，分不出誰有效。同一批資料拉到 5 年後
     #    趨勢結構分 t 從 1.59 回到 2.03——**差別是樣本量，不是模型**。
-    #    5 年是 yfinance 這條路徑拿得到的上限（download_history_bulk period="5y"）。
+    #    ⚠️ 2026-10 更正：5 年不是資料來源的上限，是 period="5y" 自己設的；
+    #    yfinance 的台股日線大多回溯到 2000 年，價格快照也存了完整歷史。
+    #    下載窗 5 年扣掉 260 列暖身與 60 日前瞻，實際換股期間只有約 3.7 年。
     ap.add_argument("--years", type=float, default=5.0)
     ap.add_argument("--topn", type=int, default=TOPN_DEFAULT)
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
     print(f"設定: 前{args.stocks}檔 / 每{args.every}日換股 / 近{args.years}年 / "
           f"選前{args.topn}名\n")
 
-    codes = listed_pool(args.pool)
-    frames = download_history_bulk(codes, period="5y", chunk=120)
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    codes = snap.pool(args.pool)
+    frames = snap.history(codes, period="5y")
     enriched = {}
     for c, d in frames.items():
         if len(d) >= MIN_HISTORY + max(FWD):
@@ -118,8 +127,7 @@ def main():
         sub = df.loc[:pd.Timestamp(f"{ds[:4]}-{ds[4:6]}-{ds[6:]}")]
         return float(sub["Close"].iloc[-1]) if len(sub) else None
 
-    val_dates = sorted(p.stem.replace("val_", "")
-                       for p in CACHE_DIR.glob("val_*.json"))
+    val_dates = cached_dates("val")      # 價格快照裡凍結的估值快照日期
     eps_tl = build_eps_timeline(val_dates, close_on)
     print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {len(eps_tl)} 檔\n")
 
@@ -132,7 +140,7 @@ def main():
     rebal = list(range(start_i, end_i, args.every))
     print(f"換股日 {len(rebal)} 個（{common[start_i].date()} ~ {common[end_i].date()}）\n")
 
-    imap = get_industry_map()
+    imap = snap.industry_map()
     keys = [s["key"] for s in STRATEGIES]
     # 交叉篩選：同時擠進兩個策略前 N 名的股票。使用者會用這個選股，
     # 那就必須知道它到底有沒有比單一策略好——本專案已三次驗證「多加一層過濾更差」，
@@ -399,6 +407,9 @@ def main():
         addon_out[kk] = rec
 
     payload = {
+        "data_snapshot": snap.describe(),
+        "frozen_inputs_missing": frozen_inputs_note(),
+        "eps_timeline_last": val_dates[-1] if val_dates else None,
         "generated_periods": len(dates_used),
         "date_range": [str(dates_used[0].date()), str(dates_used[-1].date())],
         "topn": args.topn,
@@ -416,7 +427,7 @@ def main():
         "caveats": {
             "t_stat": ("t 值為 Newey-West（Bartlett kernel，lag = 持有天數/換股間隔 − 1），"
                        "已修正重疊視窗造成的高估；`t_raw` 是未修正的舊算法，僅供對照"),
-            "survivorship": ("股票池取自**今天仍在上市**的公司，"
+            "survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
                              "區間內已下市者完全不在樣本中——所有策略的數字都因此偏樂觀"),
         },
         "strategies": out,
@@ -425,6 +436,13 @@ def main():
         # 畫面上的說明由它生成（`app._pe_evidence_note`），不要寫死。
         "addon_pe": addon_out,
     }
+    if val_dates and dates_used and (dates_used[-1] - pd.Timestamp(val_dates[-1])).days > 45:
+        print(f"⚠️ 估值快照只到 {val_dates[-1]}，換股日延伸到 {dates_used[-1].date()} —— "
+              "之後的本益比用的是較舊的 EPS（建快照前先跑 prefetch_histdata.py 補估值）")
+    _miss = frozen_inputs_note()
+    if _miss:
+        print("⚠️ 價格快照裡凍結的估值／資券快照缺日期（相關模型用到的資料較少）："
+              + "、".join(f"{k} {v['n']} 天" for k, v in _miss.items()))
     with open("strategy_comparison.json", "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print("\n已存出 strategy_comparison.json")

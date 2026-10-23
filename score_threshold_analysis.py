@@ -23,9 +23,7 @@ from services.technical import (
     analyze_volume_price,
 )
 from services.potential import calculate_potential_score
-from services.universe import download_history_bulk
-# 本腳本只報勝率與平均（沒有 t 檢定），所以只需要池子的共用實作。
-from services.backtest_stats import listed_pool
+from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 
 FWD = (5, 20, 60)
 HZ_NAME = {5: "1週", 20: "1個月", 60: "3個月"}
@@ -56,11 +54,16 @@ def main():
     ap.add_argument("--pool", type=int, default=0)      # 0 ＝全部上市
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--years", type=float, default=5.0)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
-    print("① 下載資料…")
-    codes = listed_pool(args.pool)
-    frames = download_history_bulk(codes, period="5y", chunk=120)
+    print("① 讀取價格快照…")
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    codes = snap.pool(args.pool)
+    frames = snap.history(codes, period="5y")
 
     print("② 計算指標…")
     enriched = {}
@@ -206,7 +209,8 @@ def main():
 
     import json
     with open("score_thresholds.json", "w", encoding="utf-8") as f:
-        json.dump({"buckets": [f"{lo}-{hi}" for lo, hi in BUCKETS],
+        json.dump({"data_snapshot": snap.describe(),
+                   "buckets": [f"{lo}-{hi}" for lo, hi in BUCKETS],
                    "periods": len(rebal), "scores": summary}, f,
                   ensure_ascii=False, indent=2)
     print("\n已存出 score_thresholds.json")

@@ -184,10 +184,11 @@ def prepare_ctx(results, ctx):
     ctx = dict(ctx)
     if "hot_sectors" not in ctx:
         try:
-            from services.sector import analyse_sectors, get_industry_map
+            # industry_map()：研究腳本凍結了產業分類時用快照版本，App 照舊即時抓
+            from services.sector import analyse_sectors, industry_map
             secs = analyse_sectors(results, min_members=3)
             ctx["hot_sectors"] = {s["name"] for s in secs[:5]}
-            ctx["industry_of"] = get_industry_map()
+            ctx["industry_of"] = industry_map()
         except Exception:
             ctx["hot_sectors"], ctx["industry_of"] = set(), {}
     return ctx

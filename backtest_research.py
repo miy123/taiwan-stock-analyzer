@@ -21,8 +21,6 @@ import os
 import statistics as stat
 import sys
 
-import yfinance as yf
-
 sys.path.insert(0, ".")
 
 from services.technical import (
@@ -30,9 +28,11 @@ from services.technical import (
     analyze_volume_price, calculate_risk_plan,
 )
 from services.potential import calculate_potential_score
-from services.universe import download_history_bulk
-from services.backtest_stats import t_newey_west, t_stat, nonoverlap, listed_pool
-from services.sector import get_industry_map
+from services.price_snapshot import (
+    open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
+    INPUT_MIN_COVERAGE,
+)
+from services.backtest_stats import t_newey_west, t_stat, nonoverlap
 
 # App 讀的實證檔。先前這支腳本只印不存，於是這個檔案沒有任何程式能重現。
 _OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -44,74 +44,48 @@ MIN_HISTORY = 260          # 評分所需最少歷史長度
 # ── 可還原到歷史日期的「非價量」資料 ─────────────────────────────────────────
 # 先前結論說「基本面無法回測」只對了一半：ROE／營收成長確實沒有歷史快照，
 # 但**估值面（本益比／殖利率／股價淨值比）證交所有逐日資料**（BWIBBU_d），
-# 融資籌碼也有（MI_MARGN）。兩者都是「每個換股日 1 次請求」，可負擔。
-_VAL_URL = ("https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d"
-            "?date={d}&selectType=ALL&response=json")
+# 融資籌碼也有（MI_MARGN）。
+# 2026-10 起兩者都改走 services/histdata：研究時讀價格快照裡凍結的副本，不連網。
 _val_cache, _mgn_cache = {}, {}
 _val_fetch_failures = []
 
 
-def _num(x):
-    try:
-        v = float(str(x).replace(",", "").strip())
-        return v if v != 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
-def get_hist_valuation(date_str, retries=3):
+def get_hist_valuation(date_str):
     """
     {code: {pe, dy, pb}} 於指定日期（YYYYMMDD）。
 
-    ⚠️ 證交所 BWIBBU_d 會限流：被擋時**回傳非 JSON**（HTML 錯誤頁），舊版把例外
-    默默吞掉當成「當天沒資料」，導致 179 個日期只有 50 個成功且非隨機
-    ——估值模型的結論因此**不可信**。此處改為指數退避重試，並回報失敗率，
-    讓「資料抓不到」不會偽裝成「因子無效」。
+    2026-10 起改走 `services.histdata.valuation_snapshot`：研究時讀價格快照裡凍結的副本，
+    不連網。先前這裡每次執行都即時打 BWIBBU_d，限流狀況一變，結果就跟著變。
+    查不到的日期照舊記進 `_val_fetch_failures`，報表會示警 ——
+    「資料抓不到」不能偽裝成「因子無效」。0 一律當成缺值（與先前自己解析時的規則相同）。
     """
     if date_str in _val_cache:
         return _val_cache[date_str]
-    import time
-    import requests
-    out, blocked = {}, False
-    for attempt in range(retries):
-        try:
-            time.sleep(1.5 * (2 ** attempt))       # 1.5s → 3s → 6s 指數退避
-            resp = requests.get(_VAL_URL.format(d=date_str), timeout=30,
-                                headers={"User-Agent": "Mozilla/5.0"})
-            j = resp.json()                         # 被擋時這裡會拋 JSONDecodeError
-            if j.get("stat") == "OK" and j.get("data"):
-                for row in j["data"]:
-                    if len(row) >= 7:
-                        out[str(row[0]).strip()] = {
-                            "pe": _num(row[5]), "dy": _num(row[3]), "pb": _num(row[6]),
-                        }
-                blocked = False
-                break
-            blocked = False                          # 正常回應但當天無資料
-        except ValueError:                           # 非 JSON = 被限流
-            blocked = True
-            continue
-        except Exception:
-            continue
-    if blocked:
+    from services.histdata import valuation_snapshot
+    snap = valuation_snapshot(date_str)
+    if snap is None:
         _val_fetch_failures.append(date_str)
+        snap = {}
+    out = {code: {k: (rec.get(k) or None) for k in ("pe", "dy", "pb")}
+           for code, rec in snap.items()}
     _val_cache[date_str] = out
     return out
 
 
 def get_hist_margin(date_str):
-    """{code: {usage_pct, change_pct}} 於指定日期。"""
+    """
+    {code: {usage_pct, change_pct}} 於指定日期。
+
+    2026-10 起改走 `services.histdata.margin_snapshot`（研究時讀凍結副本、不連網）。
+    先前這裡每次都直接打證交所 MI_MARGN、沒有磁碟快取：同一份資料重跑，
+    融資類模型會因當下限流與否得到不同數字（實測「長線+融資減少」+1.69% 與 −0.40%）。
+    """
     if date_str in _mgn_cache:
         return _mgn_cache[date_str]
-    from services.margin import _fetch_twse_margin_table
-    out = {}
-    try:
-        tbl = _fetch_twse_margin_table.__wrapped__(date_str)
-        for code, rec in (tbl or {}).items():
-            out[code] = {"usage_pct": rec.get("usage_pct"),
-                         "change_pct": rec.get("change_pct")}
-    except Exception:
-        pass
+    from services.histdata import margin_snapshot
+    tbl = margin_snapshot(date_str) or {}
+    out = {code: {"usage_pct": rec.get("usage_pct"), "change_pct": rec.get("change_pct")}
+           for code, rec in tbl.items()}
     _mgn_cache[date_str] = out
     return out
 
@@ -122,8 +96,11 @@ ROUND_TRIP_COST = 0.585
 
 # ── 模型定義 ──────────────────────────────────────────────────────────────────
 # 每個模型 = (名稱, 排序函式, 過濾函式)。sig 是當日算好的訊號字典。
-def _m(name, key, filt=None, desc=""):
-    return {"name": name, "key": key, "filter": filt, "desc": desc}
+def _m(name, key, filt=None, desc="", needs=()):
+    """needs：這個模型依賴的非價量資料（"mgn" 資券、"val" 估值）。
+    當天沒有那份資料就跳過這一期；整體命中不足 INPUT_MIN_COVERAGE 就整個不輸出 ——
+    否則濾網裡的「缺值就放行」會讓它悄悄變成沒加濾網的基礎模型。"""
+    return {"name": name, "key": key, "filter": filt, "desc": desc, "needs": tuple(needs)}
 
 
 MODELS = [
@@ -216,37 +193,37 @@ MODELS = [
     # ── 多重確認：疊加過濾條件會不會因候選太少而反效果？──────────────────
     _m("長線+量能+融資", lambda s: s["h_long"],
        lambda s: s["vol_adj"] >= 0 and ((s["mgn_chg"] is None) or s["mgn_chg"] <= 0),
-       "長線分 + 量價未轉弱 + 融資未增"),
+       "長線分 + 量價未轉弱 + 融資未增", needs=("mgn",)),
     _m("長線+量能+中線", lambda s: s["h_long"],
        lambda s: s["vol_adj"] >= 0 and s["h_medium"] >= 60,
        "長線分 + 量價未轉弱 + 中線≥60"),
     _m("長線+四重確認", lambda s: s["h_long"],
        lambda s: (s["vol_adj"] >= 0 and s["h_medium"] >= 60
                   and ((s["mgn_chg"] is None) or s["mgn_chg"] <= 0)),
-       "長線分 + 量價 + 中線 + 融資 全部要過"),
+       "長線分 + 量價 + 中線 + 融資 全部要過", needs=("mgn",)),
 
     # ── 估值面（歷史可還原：證交所 BWIBBU_d）──────────────────────────────
     _m("低本益比(價值)", lambda s: -(s["pe"] or 9999),
-       lambda s: s["pe"] is not None and 0 < s["pe"] < 100, "純價值：本益比越低越前面"),
+       lambda s: s["pe"] is not None and 0 < s["pe"] < 100, "純價值：本益比越低越前面", needs=("val",)),
     _m("高殖利率", lambda s: (s["dy"] or -1),
-       lambda s: s["dy"] is not None and s["dy"] > 0, "純殖利率排序"),
+       lambda s: s["dy"] is not None and s["dy"] > 0, "純殖利率排序", needs=("val",)),
     _m("低股價淨值比", lambda s: -(s["pb"] or 9999),
-       lambda s: s["pb"] is not None and 0 < s["pb"] < 20, "純 P/B 排序"),
+       lambda s: s["pb"] is not None and 0 < s["pb"] < 20, "純 P/B 排序", needs=("val",)),
     _m("長線+合理估值", lambda s: s["h_long"],
        lambda s: s["pe"] is not None and 0 < s["pe"] < 30,
-       "長線分但排除本益比>30"),
+       "長線分但排除本益比>30", needs=("val",)),
     _m("長線+高殖利率", lambda s: s["h_long"],
-       lambda s: (s["dy"] or 0) >= 3, "長線分且殖利率≥3%"),
+       lambda s: (s["dy"] or 0) >= 3, "長線分且殖利率≥3%", needs=("val",)),
 
     # ── 融資籌碼（歷史可還原：證交所 MI_MARGN）────────────────────────────
     _m("長線+融資健康", lambda s: s["h_long"],
        lambda s: (s["mgn_usage"] is None) or s["mgn_usage"] < 15,
-       "長線分且融資使用率<15%"),
+       "長線分且融資使用率<15%", needs=("mgn",)),
     _m("長線+融資減少", lambda s: s["h_long"],
        lambda s: (s["mgn_chg"] is None) or s["mgn_chg"] <= 0,
-       "長線分且融資餘額未增加"),
+       "長線分且融資餘額未增加", needs=("mgn",)),
     _m("融資使用率高(反向)", lambda s: (s["mgn_usage"] or -1),
-       lambda s: s["mgn_usage"] is not None, "對照：專買散戶槓桿最重的"),
+       lambda s: s["mgn_usage"] is not None, "對照：專買散戶槓桿最重的", needs=("mgn",)),
 ]
 
 # 需要「大盤翻空就空手」的模型（單獨處理，因為要記錄 0% 而非略過）
@@ -307,14 +284,16 @@ def main():
     ap.add_argument("--run-key", default=None,
                     help="寫進 backtest_results.json 的哪一個 run（預設依 --years 判斷）")
     ap.add_argument("--pool", type=int, default=0,
-                    help="下載幾檔（0 ＝全部上市）。可投資範圍由當日流動性決定")
+                    help="用價格快照清單的前幾檔（0 ＝全部上市）。可投資範圍由當日流動性決定")
     ap.add_argument("--stocks", type=int, default=400,
                     help="每個換股日的可投資範圍（依當日流動性取前 N 檔）")
     ap.add_argument("--every", type=int, default=10, help="每隔幾個交易日換股一次")
     ap.add_argument("--years", type=float, default=2.0, help="回測涵蓋幾年")
     ap.add_argument("--topn", type=int, default=10, help="每次選前幾名")
     ap.add_argument("--valuation", action="store_true",
-                    help="抓歷史估值(本益比/殖利率/PB)。證交所會限流，需節流故很慢，預設關閉")
+                    help="使用歷史估值(本益比/殖利率/PB)，讀價格快照裡凍結的資料。"
+                         "快照通常只有每月一份，命中不足九成時估值類模型不輸出")
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
     print(f"設定: 前{args.stocks}檔流動股 / 每{args.every}交易日換股 / "
@@ -325,8 +304,12 @@ def main():
     # ⚠️ 池子用今天的成交金額排序取前 N 檔＝前視偏誤（後來才變熱門的股票
     #    多半是因為漲了很多）。改成下載全部上市，實際可投資範圍由迴圈裡
     #    「近 20 日平均成交金額 ≥ 2000 萬」這條**當日**條件決定。
-    codes = listed_pool(args.pool)
-    frames = download_history_bulk(codes, period="5y", chunk=120)
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    codes = snap.pool(args.pool)
+    frames = snap.history(codes, period="5y")
     print(f"   取得 {len(frames)} 檔歷史資料")
 
     print("② 預先計算指標（一次算完，之後切片即為當日狀態）…")
@@ -359,7 +342,7 @@ def main():
     print("④ 判讀各換股日的大盤環境（加權指數）…")
     regime_at = {}
     try:
-        tw = yf.download("^TWII", period="5y", auto_adjust=True, progress=False)
+        tw = snap.index("^TWII", period="5y")
         twc = tw["Close"]
         if hasattr(twc, "columns"):
             twc = twc.iloc[:, 0]
@@ -387,20 +370,22 @@ def main():
         print("   " + "、".join(f"{k} {v} 期" for k, v in cnt.most_common()))
     print()
 
-    industry = get_industry_map()
+    industry = snap.industry_map()
     print(f"⑤ 產業別對照載入 {len(industry)} 檔\n")
 
     # 累積結果: model -> horizon -> list of (ret, bench)
     results = {m["name"]: {h: [] for h in FWD} for m in MODELS}
     bench_all = {h: [] for h in FWD}
     coverage = {m["name"]: 0 for m in MODELS}
+    inputs_days, processed = {"mgn": 0, "val": 0}, 0      # 有資券／估值表的換股日數
 
     for n, i in enumerate(rebal, 1):
         date = common[i]
-        # 該日的估值與融資快照（每個換股日各 1 次請求，已快取）
+        # 該日的估值與融資快照（讀價格快照裡凍結的副本，不連網）
         dstr = date.strftime("%Y%m%d")
         val_map = get_hist_valuation(dstr) if args.valuation else {}
         mgn_map = get_hist_margin(dstr)
+        day_inputs = {"mgn": bool(mgn_map), "val": bool(val_map)}
         # ① 先決定當日的可投資範圍：近20日均額 ≥2000萬，再取**前 --stocks 檔**。
         #
         # ⚠️ 兩件事要一起做才對得起「可比」：
@@ -495,10 +480,15 @@ def main():
 
         if len(day_sigs) < 30:
             continue
+        processed += 1
+        for k in inputs_days:
+            inputs_days[k] += day_inputs[k]
         for h in FWD:
             bench_all[h].append(stat.mean(x["fwd"][h] for x in day_sigs))
 
         for m in MODELS:
+            if any(not day_inputs[n] for n in m["needs"]):
+                continue        # 當天沒有這份資料：跳過這一期，不要讓濾網全部放行
             pool = [x for x in day_sigs if (m["filter"](x) if m["filter"] else True)]
             if not pool:
                 continue
@@ -521,9 +511,36 @@ def main():
             print(f"   進度 {n}/{len(rebal)}  ({date.date()}, 當日合格 {len(day_sigs)} 檔)")
 
     # ── 報表 ──────────────────────────────────────────────────────────────────
+    # ── 輸入資料不足的模型不輸出 ─────────────────────────────────────────────
+    requested = ["mgn"] + (["val"] if args.valuation else [])
+    inputs_cov = {k: (round(inputs_days[k] / processed, 3) if processed else 0.0)
+                  for k in requested}
+    blocked = {}
+    for k in requested:
+        if inputs_cov[k] < INPUT_MIN_COVERAGE:
+            names = [m["name"] for m in MODELS if k in m["needs"]]
+            blocked[k] = {"coverage": inputs_cov[k], "models": names}
+            for nm in names:
+                results[nm] = {h: [] for h in FWD}
+                coverage[nm] = 0
+    _label = {"mgn": "資券", "val": "估值"}
+    for k, v in blocked.items():
+        print(f"\n⚠️ {_label[k]}資料只涵蓋 {v['coverage']:.0%} 的換股日（門檻 {INPUT_MIN_COVERAGE:.0%}），"
+              f"以下模型不輸出：{'、'.join(v['models'])}")
+    if "mgn" in blocked:
+        print("   資券要補齊：用 python3 build_price_snapshot.py --with-margin 5 重建快照；"
+              "或改用建快照時已預抓的網格（--years 2 --every 10 或 --years 3 --every 5）")
+    if "val" in blocked:
+        print("   估值：快照通常只有每月一份估值快照，逐日估值目前沒有補齊途徑 —— "
+              "估值研究請看 strategy_comparison 的相對同業本益比")
     if _val_fetch_failures:
-        print(f"\n⚠️ 估值資料被證交所限流失敗 {len(_val_fetch_failures)}/{len(rebal)} 個日期 —— "
-              f"估值類模型（低本益比/高殖利率/低P B/長線+估值）樣本不足，**其結論不可採信**。")
+        from services.histdata import is_frozen
+        if is_frozen():
+            print(f"\n⚠️ 價格快照裡沒有 {len(_val_fetch_failures)}/{len(rebal)} 個換股日的估值資料"
+                  "（不是限流，重跑也不會變）—— 估值類模型的結論不可採信。")
+        else:
+            print(f"\n⚠️ 估值資料被證交所限流失敗 {len(_val_fetch_failures)}/{len(rebal)} 個日期 —— "
+                  f"估值類模型（低本益比/高殖利率/低P B/長線+估值）樣本不足，**其結論不可採信**。")
 
     print("\n" + "=" * 104)
     print("回測結果（超額報酬 = 策略平均 − 當日全體平均；正值才代表『選股排序有價值』）")
@@ -727,6 +744,16 @@ def main():
         payload = {"meta": {}, "runs": {}}
     payload.setdefault("runs", {})[run_key] = {
         "label": f"{args.years} 年 / 每 {args.every} 交易日換股 / 前 {args.topn} 名",
+        # 資料版本記在**這個 run** 上，不放整份檔案的 meta：其他 run 沒有重算，
+        # 放 meta 會替它們的舊數字背書。
+        "data_snapshot": snap.describe(),
+        "frozen_inputs_missing": frozen_inputs_note(),
+        "inputs_coverage": inputs_cov,
+        "insufficient_inputs": blocked,
+        "universe": (f"全部上市（價格快照 {snap.id} 中 {len(codes)} 檔）；"
+                     f"每期取近20日均額 ≥2000萬且流動性前 {args.stocks} 名"),
+        "caveats": {"survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）"
+                                     "仍在上市的公司，期間內已下市者不在樣本中，數字偏樂觀")},
         "periods": len(rebal),
         "benchmark_return": {str(h): round(stat.mean(bench_all[h]), 2)
                              for h in FWD if bench_all[h]},
@@ -736,8 +763,8 @@ def main():
     payload["meta"] = {
         "generated": datetime.date.today().isoformat(),
         "script": "backtest_research.py",
-        "universe": (f"全部上市（下載 {len(codes)} 檔）；"
-                     f"每期取近20日均額 ≥2000萬且流動性前 {args.stocks} 名"),
+        # 共用 meta 只放與 run 無關的說法；本次的資料版本與股票池寫在 runs[run_key]
+        "universe": f"全部上市；每期取近20日均額 ≥2000萬且流動性前 {args.stocks} 名",
         "method": (f"每 {args.every} 交易日換股，等權買進各模型前 {args.topn} 名；"
                    "每個換股日聚合為 1 個觀測；t 值為 Newey-West"
                    "（lag = 持有天數/換股間隔 − 1，修正重疊視窗）；"
@@ -746,9 +773,13 @@ def main():
         "signals_excluded": "基本面、新聞情緒、分析師目標價（無歷史快照，納入會造成前視偏誤）",
         "caveats": {
             "t_stat": "t 值為 Newey-West，已修正重疊視窗高估；t_raw 為未修正的舊算法",
-            "survivorship": "股票池取自今天仍在上市的公司，期間內已下市者不在樣本中，數字偏樂觀",
+            "survivorship": "股票池取自資料建立當日仍在上市的公司，期間內已下市者不在樣本中，數字偏樂觀",
         },
     }
+    _miss = frozen_inputs_note()
+    if _miss:
+        print("⚠️ 價格快照裡凍結的估值／資券快照缺日期（相關模型用到的資料較少）："
+              + "、".join(f"{k} {v['n']} 天" for k, v in _miss.items()))
     with open(_OUT, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n已存出 {_OUT}（run key: {run_key}）")

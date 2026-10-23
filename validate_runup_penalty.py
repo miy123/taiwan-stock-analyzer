@@ -24,8 +24,8 @@ import argparse
 
 import numpy as np
 
-from services.universe import download_history_bulk
-from services.backtest_stats import t_stat, t_newey_west, listed_pool
+from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
+from services.backtest_stats import t_stat, t_newey_west
 from services.technical import (
     calculate_indicators, calculate_horizon_scores, analyze_volume_price,
 )
@@ -83,10 +83,15 @@ def main():
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--years", type=float, default=3.0)
     ap.add_argument("--topn", type=int, default=10)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
     print(f"設定: 前{args.stocks}檔 / 每{args.every}日換股 / 近{args.years}年 / 選前{args.topn}名\n")
-    frames = download_history_bulk(listed_pool(args.pool), period="5y", chunk=120)
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    frames = snap.history(snap.pool(args.pool), period="5y")
     enriched = {}
     for c, d in frames.items():
         if len(d) >= MIN_HISTORY + max(FWD):

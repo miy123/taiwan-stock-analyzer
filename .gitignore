@@ -26,3 +26,7 @@ trend_history.json
 # 而且全新 clone 會拿到一份過期的基準日。沒有檔案時個股頁會誠實顯示
 # 「尚未掃描」，那才是正確行為（見 services/scoring.score_single）。
 market_distribution.json
+
+# 價格快照：研究腳本的唯一價格來源（python3 build_price_snapshot.py 建立）。
+# 每份數百 MB，而且是「某一天」下載的資料，不進版控。
+.pricesnap/

@@ -17,11 +17,11 @@ from collections import defaultdict
 
 import numpy as np
 
-from services.universe import download_history_bulk
+from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.technical import calculate_indicators
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe, listed_pool,
+    t_stat, t_newey_west, nonoverlap, pit_universe,
 )
 
 MIN_HISTORY = 260
@@ -35,10 +35,15 @@ def main():
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--years", type=float, default=3.0)
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
-    codes = listed_pool(args.pool)
-    frames = download_history_bulk(codes, period="5y", chunk=120)
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    codes = snap.pool(args.pool)
+    frames = snap.history(codes, period="5y")
     enriched = {}
     for c, d in frames.items():
         if len(d) >= MIN_HISTORY + max(FWD):
@@ -143,13 +148,15 @@ def main():
 
     # 落地供 App 引用 —— UI 不該再寫死任何分桶數字（寫死的那份已經過期兩次了）
     out = {"periods": len(dates), "buckets": {},
+           "data_snapshot": snap.describe(),
            # 方法與限制跟著檔案走，畫面才引用得到（見 ui.backtest_method_note）
            "every": args.every,
            "universe": {"pool": len(codes), "per_period_cap": args.stocks,
                         "selection": "每個取樣日各自用當日往前 20 日的平均成交金額排序取前 N 檔"},
            "caveats": {
                "t_stat": "t 值為 Newey-West（已修正重疊視窗高估）；t_raw 為未修正的舊算法",
-               "survivorship": "股票池取自今天仍在上市的公司，期間內已下市者不在樣本中，數字偏樂觀",
+               "survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
+                                "期間內已下市者不在樣本中，數字偏樂觀"),
            }}
     for h in FWD:
         rows = []

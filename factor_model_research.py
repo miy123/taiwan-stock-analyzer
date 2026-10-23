@@ -29,14 +29,17 @@ from collections import defaultdict
 import numpy as np
 import pandas as pd
 
-from services.universe import download_history_bulk
+from services.price_snapshot import (
+    open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
+    INPUT_MIN_COVERAGE,
+)
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe, listed_pool,
+    t_stat, t_newey_west, nonoverlap, pit_universe,
 )
 from services.technical import calculate_indicators, analyze_volume_price
 from services.histdata import (
     valuation_snapshot, build_eps_timeline, pe_from_timeline,
-    margin_snapshot, cache_stats, CACHE_DIR,
+    margin_snapshot, cache_stats, cached_dates,
 )
 
 MIN_HISTORY = 260
@@ -201,6 +204,10 @@ MODELS = {
 }
 
 
+# 用到這些因子的模型需要資券資料（命中率不足時整組不跑）
+MARGIN_FACTORS = {"margin_usage", "margin_change", "short_ratio"}
+
+
 def score_models(ranks, n):
     """ranks: {factor: [百分位…]} → {model: [分數…]}"""
     out = {}
@@ -231,14 +238,19 @@ def main():
     ap.add_argument("--years", type=float, default=3.0)
     ap.add_argument("--topn", type=int, default=10)
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
     print(f"設定: 前{args.stocks}檔 / 每{args.every}交易日換股 / 近{args.years}年 / "
           f"選前{args.topn}名")
-    print(f"快取: {cache_stats()}\n")
 
-    codes = listed_pool(args.pool)
-    frames = download_history_bulk(codes, period="5y", chunk=120)
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    print(f"快取（快照裡凍結的副本）: {cache_stats()}\n")
+    codes = snap.pool(args.pool)
+    frames = snap.history(codes, period="5y")
     enriched = {}
     for c, d in frames.items():
         if len(d) >= MIN_HISTORY + max(FWD):
@@ -248,9 +260,8 @@ def main():
                 pass
     print(f"可用 {len(enriched)} 檔")
 
-    # 估值時間軸（用已快取的每月快照；沒快取的日期會被跳過而非硬抓）
-    val_dates = sorted(p.stem.replace("val_", "")
-                       for p in CACHE_DIR.glob("val_*.json"))
+    # 估值時間軸（用價格快照裡凍結的每月快照；沒有的日期會被跳過而非硬抓）
+    val_dates = cached_dates("val")
     print(f"估值快照 {len(val_dates)} 個日期"
           f"（{val_dates[0] if val_dates else '無'} ~ {val_dates[-1] if val_dates else '無'}）")
 
@@ -273,6 +284,22 @@ def main():
     rebal = list(range(start_i, end_i, args.every))
     print(f"換股日 {len(rebal)} 個（{common[start_i].date()} ~ {common[end_i].date()}）\n")
 
+    # 資券命中率：快照裡凍結的資券日期對不上換股日時，資券類模型等於沒有資料
+    # （pct_rank 把缺值全部給 50，純資券模型會在同分裡任意挑）→ 不足門檻就整組不跑。
+    # 只能整組排除、不能逐日跳過：各模型的結果靠「位置」對齊，走查是用位置切的。
+    _mgn_have = set(cached_dates("mgn"))
+    _grid = [common[i].strftime("%Y%m%d") for i in rebal]
+    mgn_grid_cov = (sum(1 for d in _grid if d in _mgn_have) / len(_grid)) if _grid else 0.0
+    insufficient = {}
+    if mgn_grid_cov < INPUT_MIN_COVERAGE:
+        _mgn_models = [m for m, w in MODELS.items() if set(w) & MARGIN_FACTORS]
+        for m in _mgn_models:
+            MODELS.pop(m)
+        insufficient["mgn"] = {"coverage": round(mgn_grid_cov, 3), "models": _mgn_models}
+        print(f"⚠️ 資券資料只涵蓋 {mgn_grid_cov:.0%} 的換股日（門檻 {INPUT_MIN_COVERAGE:.0%}），"
+              f"以下 {len(_mgn_models)} 個模型不跑：{'、'.join(_mgn_models)}\n"
+              "   要補齊：用 python3 build_price_snapshot.py --with-margin 5 重建快照\n")
+
     # 結果容器
     res = {m: {h: [] for h in FWD} for m in MODELS}
     absr = {m: {h: [] for h in FWD} for m in MODELS}   # 絕對報酬（給 UI 顯示）
@@ -287,7 +314,7 @@ def main():
         if k % 20 == 0:
             print(f"  {k}/{len(rebal)}  {date.date()}", flush=True)
 
-        mgn_tbl = margin_snapshot(ds)          # 已快取則不打 API
+        mgn_tbl = margin_snapshot(ds)          # 讀快照裡凍結的副本，不連網；缺的日期記下來
 
         day = []
         for code, d in enriched.items():
@@ -446,6 +473,11 @@ def main():
         print(line)
 
     out = {
+        "data_snapshot": snap.describe(),
+        "frozen_inputs_missing": frozen_inputs_note(),
+        "inputs_coverage": {"mgn_dates": round(mgn_grid_cov, 3)},
+        "insufficient_inputs": insufficient,
+        "eps_timeline_last": val_dates[-1] if val_dates else None,
         "generated_periods": len(dates_used),
         "date_range": [str(dates_used[0].date()), str(dates_used[-1].date())],
         "benchmark": {f"h{h}": float(np.mean(benchr[h])) for h in FWD},
@@ -470,6 +502,13 @@ def main():
             } for m in MODELS
         },
     }
+    if val_dates and dates_used and (dates_used[-1] - pd.Timestamp(val_dates[-1])).days > 45:
+        print(f"⚠️ 估值快照只到 {val_dates[-1]}，換股日延伸到 {dates_used[-1].date()} —— "
+              "之後的本益比用的是較舊的 EPS（建快照前先跑 prefetch_histdata.py 補估值）")
+    _miss = frozen_inputs_note()
+    if _miss:
+        print("⚠️ 價格快照裡凍結的估值／資券快照缺日期（相關模型用到的資料較少）："
+              + "、".join(f"{k} {v['n']} 天" for k, v in _miss.items()))
     with open("factor_model_results.json", "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
     print("\n已存出 factor_model_results.json")

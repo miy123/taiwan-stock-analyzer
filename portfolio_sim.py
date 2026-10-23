@@ -30,11 +30,11 @@ import os
 
 import numpy as np
 
-from services.universe import download_history_bulk
+from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.technical import calculate_indicators
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS
 from services.strategies import STRATEGIES, select
-from services.backtest_stats import pit_universe, listed_pool
+from services.backtest_stats import pit_universe
 from services.scoring import BUY_BAR
 
 MIN_HISTORY = 260
@@ -61,12 +61,17 @@ def main():
     ap.add_argument("--grid", type=int, default=5, help="最細的換股網格（交易日）")
     ap.add_argument("--strategy", default="trend")
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    add_snapshot_arg(ap)
     args = ap.parse_args()
 
     sdef = next(s for s in STRATEGIES if s["key"] == args.strategy)
     print(f"策略：{sdef['label']}　選前 {args.topn} 名　近 {args.years} 年\n")
 
-    frames = download_history_bulk(listed_pool(args.pool), period="5y", chunk=120)
+    # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
+    # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
+    snap = open_snapshot(args.snapshot)
+    print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    frames = snap.history(snap.pool(args.pool), period="5y")
     enriched = {}
     for c, d in frames.items():
         if len(d) >= MIN_HISTORY + 60:
@@ -331,6 +336,7 @@ def main():
         print(f"  · ⚠️ 本次只有 {years:.2f} 年，**不年化**（不滿一年年化會把雜訊"
               "放大成長多部位不可能出現的數字）")
     payload = {
+        "data_snapshot": snap.describe(),
         "strategy": args.strategy, "topn": args.topn,
         "years": round(years, 2), "grid": args.grid,
         # 基準一起存檔：畫面要講「策略回檔 X% 而基準只有 Y%」時才有得讀，

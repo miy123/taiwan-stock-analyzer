@@ -39,8 +39,47 @@ def _num(x):
         return None
 
 
+# ── 凍結模式（研究腳本用）──────────────────────────────────────────────────
+# `price_snapshot.Snapshot.activate()` 會把讀取位置換成價格快照裡凍結的那一份
+# `.histcache` 副本：之後只讀不寫、也不連網，查不到的日期記在 `frozen_misses()`。
+# 否則同一份價格快照重跑，資券與估值仍會隨當天的網路與限流狀況而變
+# （backtest_research 的融資類模型就是這樣跑出 +1.69% 與 −0.40% 兩種結果）。
+_FROZEN_DIR = None
+_FROZEN_MISSES = {}
+
+
+def freeze_cache(path):
+    """之後只讀 `path` 底下的凍結副本，不連網、不寫檔；傳 None 解除。"""
+    global _FROZEN_DIR
+    _FROZEN_DIR = Path(path) if path else None
+    _FROZEN_MISSES.clear()
+
+
+def is_frozen():
+    return _FROZEN_DIR is not None
+
+
+def frozen_misses():
+    """凍結模式下查不到的日期 {kind: [日期]} —— 研究輸出要寫出來，缺資料不能偽裝成沒訊號。"""
+    return {k: sorted(v) for k, v in _FROZEN_MISSES.items()}
+
+
+def _miss(kind, key):
+    _FROZEN_MISSES.setdefault(kind, set()).add(key)
+
+
+def cache_dir():
+    """目前生效的快取位置：凍結時是快照裡的副本，否則是專案的 `.histcache/`。"""
+    return _FROZEN_DIR if _FROZEN_DIR is not None else CACHE_DIR
+
+
+def cached_dates(kind):
+    """快取裡有哪些日期（例如 kind='val' → ['20220901', …]），由舊到新。"""
+    return sorted(p.stem[len(kind) + 1:] for p in cache_dir().glob(f"{kind}_*.json"))
+
+
 def _cache_path(kind, key):
-    return CACHE_DIR / f"{kind}_{key}.json"
+    return cache_dir() / f"{kind}_{key}.json"
 
 
 def _load(kind, key):
@@ -54,6 +93,8 @@ def _load(kind, key):
 
 
 def _save(kind, key, data):
+    if _FROZEN_DIR is not None:          # 凍結模式只讀
+        return
     try:
         _cache_path(kind, key).write_text(json.dumps(data))
     except Exception:
@@ -69,6 +110,9 @@ def valuation_snapshot(date_str, retries=4, base_sleep=4.0):
     cached = _load("val", date_str)
     if cached is not None:
         return cached or None
+    if _FROZEN_DIR is not None:          # 凍結模式不連網
+        _miss("val", date_str)
+        return None
 
     for attempt in range(retries):
         try:
@@ -149,6 +193,9 @@ def margin_snapshot(date_str):
     cached = _load("mgn", date_str)
     if cached is not None:
         return cached
+    if _FROZEN_DIR is not None:          # 凍結模式不連網
+        _miss("mgn", date_str)
+        return {}
 
     out = {}
     try:
@@ -171,7 +218,8 @@ def margin_snapshot(date_str):
 
 def cache_stats():
     """快取現況 —— 讓回測報表能誠實說明有多少資料是真的抓到的。"""
-    v = list(CACHE_DIR.glob("val_*.json"))
-    m = list(CACHE_DIR.glob("mgn_*.json"))
+    d = cache_dir()
+    v = list(d.glob("val_*.json"))
+    m = list(d.glob("mgn_*.json"))
     return {"valuation_dates": len(v), "margin_dates": len(m),
-            "dir": str(CACHE_DIR)}
+            "dir": str(d), "frozen": _FROZEN_DIR is not None}
