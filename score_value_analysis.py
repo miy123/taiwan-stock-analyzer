@@ -22,7 +22,7 @@ from collections import defaultdict
 import numpy as np
 
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
-from services.backtest_stats import t_newey_west
+from services.backtest_stats import t_newey_west, t_crit
 from services.technical import calculate_indicators, calculate_horizon_scores
 
 MIN_HISTORY = 260
@@ -165,11 +165,13 @@ def main():
         a88 = float(np.mean([s88[dt] for dt in both]))
         t = _tstat(d, args.every, h)
         win = 100 * sum(1 for x in d if x > 0) / len(d)
-        verdict = ("94 顯著較優" if t > 1.96 else
-                   "88 顯著較優" if t < -1.96 else "**沒有顯著差異**")
+        crit = t_crit(len(d), h, args.every)     # 校準門檻（重疊視窗下 1.96 太寬鬆）
+        verdict = ("94 顯著較優" if t > crit else
+                   "88 顯著較優" if t < -crit else "**沒有顯著差異**")
         print(f"\n  持有 {h} 日（同時出現的 {len(both)} 期配對比較）")
         print(f"    分數 94 超額 {a94:+.2f}%   分數 88 超額 {a88:+.2f}%")
-        print(f"    差值 {np.mean(d):+.2f}%   t={t:+.2f}   94 贏過 88 的期數比例 {win:.1f}%")
+        print(f"    差值 {np.mean(d):+.2f}%   t={t:+.2f}（門檻 ±{crit:.2f}）"
+              f"   94 贏過 88 的期數比例 {win:.1f}%")
         print(f"    → {verdict}")
 
     # ── 單調性檢定：分數越高，超額報酬真的越高嗎？────────────────────────

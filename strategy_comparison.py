@@ -44,7 +44,8 @@ from services.limit_up import streaks_from_closes, MAX_DAYS_AGO, MIN_STREAK
 from services.sector import pe_medians, rel_pe_pct
 from services.strategies import PE_DISCOUNT_PCT
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe,
+    t_stat, t_newey_west, nonoverlap, pit_universe, significance, paired_test, holm,
+    excess_persistence,
 )
 from itertools import combinations
 
@@ -149,8 +150,12 @@ def main():
     pairs = list(combinations(keys, 2))
     res = {k: {h: [] for h in FWD} for k in keys}
     addon = {k: {h: [] for h in FWD} for k in keys}      # 疊上估值門檻後
+    # 同一份數字再按日期存一份：配對檢定只比「兩邊都有選到股票的同一批日期」
+    resd = {k: {h: {} for h in FWD} for k in keys}
+    addond = {k: {h: {} for h in FWD} for k in keys}
     addon_n = defaultdict(list)
     cross = {f"{a}+{b}": {h: [] for h in FWD} for a, b in pairs}
+    crossd = {f"{a}+{b}": {h: {} for h in FWD} for a, b in pairs}
     cross_n = defaultdict(list)
     picked_n = defaultdict(list)
     dates_used = []
@@ -247,6 +252,7 @@ def main():
                 for h in FWD:
                     r = float(np.mean([x["_fwd"][h] for x in sel_pe]))
                     addon[sdef["key"]][h].append(r - bench[h])
+                    addond[sdef["key"]][h][date] = r - bench[h]
 
         topsets = {}
         for sdef in STRATEGIES:
@@ -262,6 +268,7 @@ def main():
             for h in FWD:
                 r = float(np.mean([x["_fwd"][h] for x in sel]))
                 res[sdef["key"]][h].append(r - bench[h])
+                resd[sdef["key"]][h][date] = r - bench[h]
 
         for a, b in pairs:
             ida = {x["stock_id"] for x in topsets.get(a, [])}
@@ -272,6 +279,7 @@ def main():
             for h in FWD:
                 r = float(np.mean([x["_fwd"][h] for x in both]))
                 cross[f"{a}+{b}"][h].append(r - bench[h])
+                crossd[f"{a}+{b}"][h][date] = r - bench[h]
 
     print(f"\n有效換股日 {len(dates_used)} 個\n")
     print("=" * 100)
@@ -298,9 +306,14 @@ def main():
             win = 100 * sum(1 for x in xs if x > 0) / len(xs)
             overlap = h / args.every           # 重疊的期別數
             tnw = _t_nw(xs, overlap - 1)
+            sg = significance(tnw, len(xs), h, args.every)   # 校準門檻，不是 1.96
             line += f"{np.mean(xs):>+9.2f}%{tnw:>7.2f}{_t(xs):>7.2f}{win:>5.0f}%"
             rec[f"h{h}"] = {"excess": round(float(np.mean(xs)), 2),
                             "t": round(tnw, 2),          # ← 對外的 t 就是 NW
+                            "t_crit": sg["t_crit"], "p_value": sg["p_value"],
+                            "significant": sg["significant"],
+                            # 校準門檻的前提檢查：持有期以外還有自我相關時，門檻可能偏低
+                            "persistence": excess_persistence(xs, h, args.every),
                             "t_raw": round(_t(xs), 2),   # 舊的（高估），僅供對照
                             "overlap": round(overlap, 1),
                             "nonoverlap": _nonoverlap(xs, overlap),
@@ -309,6 +322,29 @@ def main():
                             "net_excess": round(float(np.mean(xs)) - ROUND_TRIP_COST, 2)}
         print(line)
         out[kk] = rec
+
+    # ── 配對檢定：每個策略 vs 趨勢結構分，用同一批日期的逐期差 ──────────────
+    # 比強弱不能看兩個 t 值誰大：兩個策略選到的股票高度重疊時，差的標準誤遠小於
+    # 各自的標準誤。四個比較一起做，所以另外給 Holm 校正後的 p。
+    if "trend" in keys:
+        print("\n配對檢定：各策略 − 趨勢結構分（同一批日期；p_holm 只在同一持有期內校正）")
+        for h in FWD:
+            pv = {}
+            for kk in keys:
+                if kk == "trend" or not (out.get(kk) or {}).get(f"h{h}"):
+                    continue
+                pt = paired_test(resd[kk][h], resd["trend"][h], h, args.every)
+                out[kk][f"h{h}"]["paired_vs_trend"] = pt
+                pv[kk] = pt["p_value"]
+            for kk, adj in holm(pv).items():
+                pt = out[kk][f"h{h}"]["paired_vs_trend"]
+                pt["p_holm"] = round(adj, 6) if adj is not None else None
+                # 對外下結論用這個（同一持有期內同時比了好幾個策略）
+                pt["significant_holm"] = bool(adj is not None and adj <= 0.05)
+                if pt["mean_diff"] is not None:
+                    print(f"  +{h}日 {label_of[kk]:<22} 差 {pt['mean_diff']:+.2f}%"
+                          f"  t={pt['t']:+.2f}（門檻 ±{pt['t_crit']:.2f}）"
+                          f"  p={pt['p_value']:.3f}  p_holm={pt['p_holm']:.3f}")
 
     print()
     print("=" * 100)
@@ -346,7 +382,9 @@ def main():
             _tnw = _t_nw(xs, h / args.every - 1)
             line += f"{np.mean(xs):>+9.2f}%{_tnw:>7.2f}"
             rec[f"h{h}"] = {"excess": round(float(np.mean(xs)), 2), "t": round(_tnw, 2),
-                            "periods": len(xs)}
+                            "periods": len(xs),
+                            **{k_: v_ for k_, v_ in significance(
+                                _tnw, len(xs), h, args.every).items() if k_ != "t"}}
         print(line)
         cross_out[kk] = rec
         # 與「單獨用較強的那一個」比
@@ -356,6 +394,11 @@ def main():
             print(f"{'':<30}  → +{h}日 比單獨用較強的那個 {d:+.2f}%"
                   f"（{'交集較優' if d > 0 else '交集較差'}）")
             cross_out[kk]["vs_best_solo_h60"] = round(d, 2)
+            # ⚠️ 上面那個差是「不同批日期」的平均相減（交集有選到股的日期較少）。
+            #    配對檢定只比同一批日期，才是公平的比較。
+            best = a if float(np.mean(res[a][h])) >= float(np.mean(res[b][h])) else b
+            cross_out[kk]["paired_vs_best_solo_h60"] = dict(
+                paired_test(crossd[kk][h], resd[best][h], h, args.every), solo=best)
 
     # 走查：前後半段各自獨立，看名次穩不穩
     print("\n" + "=" * 100)
@@ -400,9 +443,15 @@ def main():
                 continue
             m, d = float(np.mean(xs)), float(np.mean(xs)) - float(np.mean(base))
             line += f"{m:>+9.2f}%{d:>+8.2f}%"
+            _ta = _t_nw(xs, h / args.every - 1)
             rec[f"h{h}"] = {"excess": round(m, 2),
-                            "t": round(_t_nw(xs, h / args.every - 1), 2),
-                            "delta_vs_base": round(d, 2), "periods": len(xs)}
+                            "t": round(_ta, 2),
+                            **{k_: v_ for k_, v_ in significance(
+                                _ta, len(xs), h, args.every).items() if k_ != "t"},
+                            "delta_vs_base": round(d, 2), "periods": len(xs),
+                            # 加門檻前後的同日逐期差（delta_vs_base 是不同期數的平均相減）
+                            "paired_vs_base": paired_test(addond[kk][h], resd[kk][h],
+                                                          h, args.every)}
         print(line)
         addon_out[kk] = rec
 
@@ -425,8 +474,7 @@ def main():
         # ⚠️ 畫面上要講的限制。t 已用 Newey-West 修正重疊視窗；
         #    生存者偏誤修不掉（拿不到台股已下市公司的歷史），只能標明。
         "caveats": {
-            "t_stat": ("t 值為 Newey-West（Bartlett kernel，lag = 持有天數/換股間隔 − 1），"
-                       "已修正重疊視窗造成的高估；`t_raw` 是未修正的舊算法，僅供對照"),
+            "t_stat": ("t 值為 Newey-West（Bartlett kernel，lag = 持有天數/換股間隔 − 1）。它在重疊視窗下仍會偏大，所以顯著與否用模擬校準的門檻（t_crit、p_value），不是 1.96；significant 就是這個判定。同時比好幾個策略時沒有校正多重檢定；`t_raw` 是未修正的舊算法，僅供對照"),
             "survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
                              "區間內已下市者完全不在樣本中——所有策略的數字都因此偏樂觀"),
         },

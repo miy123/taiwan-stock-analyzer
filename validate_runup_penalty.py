@@ -25,7 +25,7 @@ import argparse
 import numpy as np
 
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
-from services.backtest_stats import t_stat, t_newey_west
+from services.backtest_stats import t_stat, t_newey_west, t_crit
 from services.technical import (
     calculate_indicators, calculate_horizon_scores, analyze_volume_price,
 )
@@ -186,9 +186,14 @@ def main():
                     continue
                 d = [y - x for x, y in zip(a, b)]
                 t = _t(d, args.every, h)
-                verd = ("顯著較優 ✅" if t > 1.96 else
-                        "顯著較差 ❌" if t < -1.96 else "無顯著差異")
-                print(f"   {v} vs A，持有{h}日：{np.mean(d):+.2f}%  t={t:+.2f}  {verd}")
+                crit = t_crit(len(d), h, args.every)   # 校準門檻，不是 1.96
+                if crit is None:
+                    print(f"   {v} vs A，持有{h}日：期數不足，不下結論")
+                    continue
+                verd = ("顯著較優 ✅" if t > crit else
+                        "顯著較差 ❌" if t < -crit else "無顯著差異")
+                print(f"   {v} vs A，持有{h}日：{np.mean(d):+.2f}%  t={t:+.2f}"
+                      f"（門檻 ±{crit:.2f}）  {verd}")
 
         # ── 走查：前半段挑到的結論，後半段是否還成立？────────────────────
         # CLAUDE.md 的規矩：不能用全期資料挑模型再用全期驗證。
@@ -203,7 +208,9 @@ def main():
                 for tag, sl in (("前半", slice(0, mid)), ("後半", slice(mid, None))):
                     d = [y - x for x, y in zip(a[sl], b[sl])]
                     t = _t(d, args.every, h)
-                    mark = "✅" if t > 1.96 else "❌" if t < -1.96 else "—"
+                    crit = t_crit(len(d), h, args.every)
+                    mark = ("（期數不足）" if crit is None else
+                            "✅" if t > crit else "❌" if t < -crit else "—")
                     out.append(f"{tag} {np.mean(d):+.2f}% (t={t:+.2f}){mark}")
                 print(f"    {v} 持有{h}日： " + "　｜　".join(out))
 

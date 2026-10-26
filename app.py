@@ -2127,12 +2127,17 @@ def render_smart_screener_page():
     _cmp20 = ev_strategy_stats(strategy, 20)
     _cmp60 = ev_strategy_stats(strategy, 60)
     _wf20 = ev_strategy_wf(strategy, 20)
+    # 顯著與否用校準門檻（evidence.strategy_stats 已補上 significant／t_crit）。
+    # ⚠️ 不要再寫 abs(t) >= 1.96：重疊視窗下那會有一成以上的誤判。
     ev_v = ev_verdict({"excess_return": _cmp20.get("excess"),
-                       "significant": abs(_cmp20.get("t") or 0) >= 1.96}
+                       "significant": bool(_cmp20.get("significant"))}
                       if _cmp20 else {})
     if _cmp20:
         _net = _cmp20.get("net_excess")
         _net_txt = (f"（扣成本 {_net:+.2f}%）" if _net is not None else "")
+        _crit = _cmp20.get("t_crit")
+        _sig_txt = (("（統計顯著" if _cmp20.get("significant") else "（不顯著")
+                    + (f"，門檻 ±{_crit:.2f}）" if _crit else "）"))
         _h60_txt = (f"　持有3個月：<b>{_cmp60['excess']:+.2f}%</b>"
                     f"（t={_cmp60['t']:+.2f}）" if _cmp60 else "")
         st.markdown(f"""
@@ -2144,7 +2149,7 @@ def render_smart_screener_page():
     <b style="color:{ev_v['color']};">超額報酬 {_cmp20['excess']:+.2f}%</b>{_net_txt}、
     贏過「隨便買」的期數比率 {_cmp20.get('beat_rate', 0):.0f}%、
     t={_cmp20.get('t', 0):+.2f}
-    {'（統計顯著）' if abs(_cmp20.get('t') or 0) >= 1.96 else '（不顯著）'}
+    {_sig_txt}
     {_h60_txt}
   </span>
 </div>""", unsafe_allow_html=True)
@@ -2210,7 +2215,7 @@ def render_smart_screener_page():
                 "環境下的表現。查無資料 ≠ 表現不佳。）"
             )
 
-        if _cmp20["excess"] < 0 and abs(_cmp20.get("t") or 0) >= 1.96:
+        if _cmp20["excess"] < 0 and _cmp20.get("significant"):
             st.warning(
                 f"⚠️ **全期間平均而言，此策略顯著輸給「隨便買」**"
                 f"（持有1個月超額 {_cmp20['excess']:+.2f}%，"
@@ -2612,9 +2617,17 @@ def render_smart_screener_page():
                       "屬逆勢型，多頭請避開。" if _cr else ""))
     elif strategy == "lowpe":
         _lp = ev_strategy_stats("lowpe", 60)
+        _lp1 = ev_strategy_stats("lowpe", 20)
         _lw = ev_strategy_wf("lowpe", 60)
-        st.caption("⚠️ 回測顯示**單純買最低本益比顯著虧錢**"
-                   + (f"（持有3個月超額 {_lp['excess']:+.2f}%、t={_lp['t']:+.2f}）" if _lp else "")
+        # 「顯著」由校準門檻決定（strategy_stats 已補上），不要寫死在文字裡
+        _lp_parts = []
+        for _d, _lab in ((_lp1, "1個月"), (_lp, "3個月")):
+            if _d:
+                _tag = ("顯著" if _d.get("significant") else
+                        f"未達門檻 ±{_d['t_crit']:.2f}" if _d.get("t_crit") else "未檢定")
+                _lp_parts.append(f"持有{_lab}超額 {_d['excess']:+.2f}%（t={_d['t']:+.2f}，{_tag}）")
+        st.caption("⚠️ 回測顯示**單純買最低本益比贏不了大盤**"
+                   + (f"（{'、'.join(_lp_parts)}）" if _lp_parts else "")
                    + (f"，而且**不穩定**：走查前半 {_lw['first_half']:+.2f}%、"
                       f"後半 {_lw['second_half']:+.2f}%" if _lw else "")
                    + "。低本益比多半反映衰退預期而非便宜。此頁供你自行研判，不是推薦。")
@@ -2678,14 +2691,25 @@ def render_sector_view(results):
         _st_sec = ev_strategy_stats("sectorhot", 60)
         _st_tr = ev_strategy_stats("trend", 60)
         if _st_sec and _st_tr:
+            # 比較兩個策略要看同一批日期的配對檢定，不是兩個平均誰高
+            _pv = _st_sec.get("paired_vs_trend") or {}
+            _worse = bool(_pv.get("significant")) and (_pv.get("mean_diff") or 0) < 0
+            if _pv.get("mean_diff") is not None:
+                _pv_txt = (f"同一批日期逐期相減平均 {_pv['mean_diff']:+.2f}%（p={_pv['p_value']:.2f}），"
+                           + ("差異顯著。" if _pv.get("significant") else "**與 0 無法區分**。"))
+            else:
+                _pv_txt = "（這份實證檔還沒有配對檢定，差異是否顯著未知。）"
             st.warning(
-                f"⚠️ **族群濾網其實是扣分的（已修正先前的結論）**——同一次回測裡，"
+                ("⚠️ **族群濾網是扣分的**" if _worse else
+                 "⚠️ **族群濾網沒有加分（已修正先前的結論）**")
+                + f"——同一次回測裡，"
                 f"「前5強族群＋趨勢分」持有3個月超額 **{_st_sec['excess']:+.2f}%**"
-                f"（t={_st_sec['t']:+.2f}），**輸給什麼濾網都不加的趨勢結構分 "
-                f"{_st_tr['excess']:+.2f}%**（t={_st_tr['t']:+.2f}）。\n\n"
+                f"（t={_st_sec['t']:+.2f}），什麼濾網都不加的趨勢結構分 "
+                f"**{_st_tr['excess']:+.2f}%**（t={_st_tr['t']:+.2f}）；{_pv_txt}\n\n"
                 "先前那句「優於預設策略」是**跨不同次回測**比出來的，"
                 "而本專案自己量過跨 run 全距（0.6~0.76%）大於模型間差異，那種比較無效。"
-                "族群動能本身確實存在，但拿它當**過濾條件**會把好股票一起砍掉。"
+                + ("拿族群動能當**過濾條件**會把好股票一起砍掉。" if _worse else
+                   "族群動能當**過濾條件**沒有證據會更好。")
             )
         _lag = ev_stats_model("強勢族群落後股", 20, run="main_3y")
         _lag3 = ev_stats_model("強勢族群落後股", 60, run="main_3y")
@@ -2734,7 +2758,8 @@ def render_sector_view(results):
         #    策略自己用的 `_trend()` 不是同一個指標——同一頁的兩份名單會不一致；
         #    而且深度分析過的 row 沒有那個鍵，只會拿到 0 分而全部墊底。
         st.markdown("#### 🔥 前 5 強族群中，趨勢結構分最高的個股")
-        st.caption("這是實證有效的做法：族群動能 + 個股也強，而**非**挑落後股。"
+        st.caption("兩種做法裡較合理的是這一種：族群動能＋個股也強，而**非**挑落後股"
+                   "（但它沒有贏過不加族群濾網的趨勢分，見上方）。"
                    "排序與『強勢族群＋趨勢分』策略用的是同一個分數。")
         hot_ids = {s["name"] for s in sectors[:5]}
         ind = get_industry_map()
@@ -2778,7 +2803,9 @@ def render_evidence_table():
         )
         st.info(
             "🔑 **關鍵在「超額報酬」而非「報酬」**——多頭時什麼都在漲，只有超額報酬"
-            "（贏過「隨便買全部」多少）才證明選股排序有價值。t值≥1.96 才代表不是運氣。"
+            "（贏過「隨便買全部」多少）才證明選股排序有價值。t 值要超過**校準門檻**才代表不是運氣"
+            "——持有期重疊時，1.96 太寬鬆，誤判率會超過一成；表中標 * 的才過門檻。"
+            "這張表同時列了很多模型，挑出最好的那個時，運氣的成分比單看一個模型更大。"
         )
         hold_label = st.radio("持有期間", ["1週", "1個月", "3個月"], index=1,
                               horizontal=True, key="ev_hold")

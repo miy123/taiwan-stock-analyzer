@@ -12,6 +12,7 @@ t 值時，等於要在五個地方各修一次——漲停的定義就是這樣
 `pit_universe()` 是它的替代品。
 """
 
+import functools
 import math
 
 import numpy as np
@@ -83,6 +84,302 @@ def nonoverlap(xs, stride):
             "t_min": round(ts[0], 2),
             "t_med": round(float(np.median(ts)), 2),
             "t_max": round(ts[-1], 2)}
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 校準過的顯著性（2026-10-23）
+# ════════════════════════════════════════════════════════════════════════
+# `t_newey_west` 本身照舊，數字可以與歷史對照。但它在重疊視窗下會**過度拒絕**：
+# 模擬（真實超額為 0、只有持有期重疊）時，|t|≥1.96 的誤判率是
+#     持有 20 日、每 5 日換股、179 期 → 11.9%（正確的 5% 門檻約 2.48）
+#     持有 60 日、每 5 日換股、179 期 → 14.9%（正確的門檻約 2.73）
+# 原因是 Bartlett 權重配 lag = q−1 只吃進重疊報酬約 67~69% 的長期變異數，
+# 再加上小樣本會低估自我共變異數。所以判斷「顯著」一律用 `significance()`：
+# 在相同的期數、持有天數、換股間隔下模擬虛無分布，|t| 的 95% 分位數就是門檻。
+#
+# 假設：各期報酬獨立、真實超額為 0。實測厚尾（t 分布 3 自由度）的門檻與常態只差約 0.02。
+# ⚠️ 這**只校準了重疊視窗，沒有校準多重檢定**：同時比很多模型時，最好那個的 t
+#    本來就會偏大（22 個相關策略時，最大 t 的 5% 門檻約 3.9），要再用 `holm()`。
+
+NULL_REPS = 40000           # 模擬次數：95% 分位數的誤差約 ±0.02
+_NULL_SEED = 20261023       # 固定種子 —— 同樣的 (n, 持有, 間隔) 永遠得到同一個門檻
+
+
+def _t_nw_rows(x, lag):
+    """`t_newey_west` 的向量化版本：x 的每一列各算一個 t，公式完全相同。"""
+    x = np.asarray(x, dtype=float)
+    n = x.shape[1]
+    m = x.mean(axis=1)
+    e = x - m[:, None]
+    var = (e * e).sum(axis=1) / n
+    for l in range(1, min(int(lag), n - 1) + 1):
+        w = 1.0 - l / (lag + 1.0)
+        var = var + 2.0 * w * (e[:, l:] * e[:, :-l]).sum(axis=1) / n
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(var > 0, m / np.sqrt(np.where(var > 0, var, 1.0) / n), 0.0)
+
+
+def _null_drawer(rng, n, hold, every):
+    """
+    虛無模型的序列產生器：每日（或每個換股間隔）的超額獨立同分布、真實平均為 0，
+    相依**只**來自持有期重疊 —— 每 `every` 天取一期、每期加總 `hold` 天，
+    與回測在**連續期數**時的結構相同（有缺期時實際重疊較少，門檻偏保守）。
+    回傳 (draw(m) → m×n 陣列, 每列的寬度)。
+    """
+    if hold % every == 0:
+        q = hold // every
+        width = n + q - 1
+
+        def draw(m):
+            c = np.cumsum(rng.standard_normal((m, width)), axis=1)
+            c = np.concatenate([np.zeros((m, 1)), c], axis=1)
+            return c[:, q:q + n] - c[:, :n]
+    else:
+        width = (n - 1) * every + hold
+        starts = np.arange(n) * every
+
+        def draw(m):
+            c = np.cumsum(rng.standard_normal((m, width)), axis=1)
+            c = np.concatenate([np.zeros((m, 1)), c], axis=1)
+            return c[:, starts + hold] - c[:, starts]
+
+    return draw, width
+
+
+def _simulate(stat_fn, n, hold, every, reps, seed_tag):
+    """在虛無模型下算 reps 次 stat_fn(m×n 陣列) → 已排序、唯讀的陣列。"""
+    rng = np.random.default_rng([_NULL_SEED + seed_tag, n, hold, every])
+    draw, width = _null_drawer(rng, n, hold, every)
+    chunk = max(200, int(3_000_000 // max(width, 1)))
+    parts, done = [], 0
+    while done < reps:
+        m = min(chunk, reps - done)
+        parts.append(stat_fn(draw(m)))
+        done += m
+    arr = np.sort(np.concatenate(parts))
+    arr.setflags(write=False)        # 快取共用，呼叫端不能改到它
+    return arr
+
+
+@functools.lru_cache(maxsize=128)
+def _null_abs_t(n, hold, every):
+    """虛無假設下 |t_newey_west| 的分布（已排序）。"""
+    lag = hold / every - 1
+    return _simulate(lambda x: np.abs(_t_nw_rows(x, lag)), n, hold, every, NULL_REPS, 0)
+
+
+def _valid(n, hold, every):
+    """期數 ≥3，持有天數與換股間隔是正整數（2.5 這種不收，免得被默默截成 2）。"""
+    try:
+        h, e = float(hold), float(every)
+        return int(n) >= 3 and h > 0 and e > 0 and h.is_integer() and e.is_integer()
+    except (TypeError, ValueError):
+        return False
+
+
+def _finite(v):
+    try:
+        return v is not None and math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def t_crit(n, hold, every, alpha=0.05):
+    """
+    `t_newey_west` 要超過多少才算顯著（雙尾 alpha）。
+    n＝期數、hold＝持有天數、every＝換股間隔（交易日）。資料不足回 None。
+    """
+    if not _valid(n, hold, every):
+        return None
+    a = _null_abs_t(int(n), int(hold), int(every))
+    return float(np.quantile(a, 1 - alpha))
+
+
+def p_value(t, n, hold, every):
+    """雙尾 p 值：虛無分布裡 |t| 不小於觀察值的比例（加 1 校正，最小 1/(N+1)）。"""
+    if not _finite(t) or not _valid(n, hold, every):
+        return None
+    a = _null_abs_t(int(n), int(hold), int(every))
+    k = len(a) - int(np.searchsorted(a, abs(float(t)), side="left"))
+    return float((k + 1) / (len(a) + 1))
+
+
+def significance(t, n, hold, every, alpha=0.05):
+    """
+    {t, t_crit, p_value, significant} —— 研究輸出與畫面判斷「顯著」的**唯一入口**。
+    不要再寫 `abs(t) >= 1.96`。
+    """
+    crit = t_crit(n, hold, every, alpha)
+    if not _finite(t) or crit is None:
+        return {"t": t, "t_crit": None, "p_value": None, "significant": False}
+    p = p_value(t, n, hold, every)
+    # 判定以 p 值為準：t_crit 是內插的分位數，正好落在門檻上時兩者可能差一點點，
+    # 統一用 p 才不會出現「p 一樣、判定不同」。t_crit 只是給人看的參考線。
+    return {"t": round(float(t), 2), "t_crit": round(crit, 2),
+            "p_value": round(p, 6), "significant": bool(p <= alpha)}
+
+
+@functools.lru_cache(maxsize=128)
+def _null_acf_tail(n, hold, every):
+    """虛無模型下，lag q..2q（已經不重疊）樣本自我相關之和的分布（已排序）。"""
+    q = int(math.ceil(hold / every))
+
+    def stat(x):
+        e = x - x.mean(axis=1, keepdims=True)
+        den = (e * e).sum(axis=1)
+        num = sum((e[:, l:] * e[:, :-l]).sum(axis=1) for l in range(q, 2 * q + 1))
+        return np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
+    return _simulate(stat, n, hold, every, 10000, 1)
+
+
+def excess_persistence(xs, hold, every, alpha=0.05):
+    """
+    校準門檻的**前提檢查**：持有期以外還有沒有自我相關。
+
+    `significance()` 假設相依只來自持有期重疊。若序列在 lag q 到 2q（已經不重疊）
+    仍有明顯的正自我相關 —— 例如風格或估值循環造成的連續好壞 —— 真實的標準誤更大，
+    校準門檻就會偏低（實測緩慢擺盪占 60 日變異 10~20% 時，誤判率回到 7~23%）。
+    回傳 {acf_sum, null_q95, flag}；flag=True 時，對外結論要說「門檻可能偏低」。
+    期數不足（≤ 2q+2）回 None。
+    """
+    if not _valid(len(xs), hold, every):
+        return None
+    q = int(math.ceil(hold / every))
+    n = len(xs)
+    if n <= 2 * q + 2 or not all(_finite(v) for v in xs):
+        return None
+    x = np.asarray(xs, dtype=float)[None, :]
+    e = x - x.mean()
+    den = float((e * e).sum())
+    if den <= 0:
+        return None
+    obs = float(sum((e[:, l:] * e[:, :-l]).sum() for l in range(q, 2 * q + 1)) / den)
+    null = _null_acf_tail(n, int(hold), int(every))
+    q95 = float(np.quantile(null, 1 - alpha))
+    return {"acf_sum": round(obs, 3), "null_q95": round(q95, 3), "flag": bool(obs > q95)}
+
+
+def t_hansen_hodrick(xs, lag):
+    """
+    Hansen–Hodrick t（等權 kernel）。重疊 q 期移動加總的長期變異數理論上正好是
+    「前 q−1 階自我共變異數等權相加」，所以比 Bartlett 不會系統性低估；
+    但小樣本仍略偏大（179 期、重疊 12 期時誤判率約 9%），判斷顯著仍以 `significance()` 為準。
+    變異數 ≤0（小樣本時常見）回 None —— 不要默默換成另一個統計量。
+    """
+    n = len(xs)
+    if n < 3:
+        return 0.0
+    x = np.asarray(xs, dtype=float)
+    e = x - x.mean()
+    g0 = float(e @ e) / n
+    var = g0
+    for l in range(1, min(int(lag), n - 1) + 1):
+        var += 2.0 * float(e[l:] @ e[:-l]) / n
+    # 「≤0」之外，抵銷到只剩浮點殘差（例如正負交錯的序列）也算退化，否則 t 會是天文數字
+    if var <= 1e-10 * g0 or g0 <= 0:
+        return None
+    return float(x.mean()) / math.sqrt(var / n)
+
+
+def paired_test(a, b, hold, every, alpha=0.05):
+    """
+    兩個策略在**同一批日期**的超額報酬差，是否顯著不為 0。
+
+    a、b 可以是 {日期: 值}（只比兩邊都有的日期），或等長、逐期對齊的序列。
+    ⚠️ 比較兩個模型**不能**看兩個 t 值誰大、或兩段範圍有沒有重疊：兩者高度相關時，
+       差的標準誤遠小於各自的標準誤，要直接檢定逐期差。
+    """
+    if isinstance(a, dict) != isinstance(b, dict):
+        raise TypeError("a、b 要同時是 {日期: 值}，或同時是逐期對齊的序列")
+    if isinstance(a, dict):
+        common = [k for k in set(a) & set(b) if _finite(a[k]) and _finite(b[k])]
+        try:
+            keys = sorted(common)
+        except TypeError:
+            keys = sorted(common, key=str)
+        d = [float(a[k]) - float(b[k]) for k in keys]
+    else:
+        if len(a) != len(b):
+            raise ValueError("兩個序列長度不同 —— 請改傳 {日期: 值}，只比共同日期")
+        d = [float(x) - float(y) for x, y in zip(a, b) if _finite(x) and _finite(y)]
+    n = len(d)
+    empty = {"n": n, "mean_diff": None, "t": None, "t_crit": None,
+             "p_value": None, "significant": False}
+    if n < 3:
+        return empty
+    if float(np.std(d)) <= 1e-12 * max(1.0, abs(float(np.mean(d)))):
+        # 逐期差幾乎是常數：t 會由浮點殘差決定（可能是 0 也可能是 1e16），不下判定
+        return dict(empty, mean_diff=round(float(np.mean(d)), 3), degenerate=True)
+    out = significance(t_newey_west(d, hold / every - 1), n, hold, every, alpha)
+    out.update({"n": n, "mean_diff": round(float(np.mean(d)), 3)})
+    return out
+
+
+def holm(pvalues):
+    """
+    Holm 校正：{名稱: p} → {名稱: 校正後 p}。
+    同時檢定好幾個候選時用它，控制「至少誤判一個」的機率；None 原樣保留。
+    """
+    items = sorted(((p, k) for k, p in pvalues.items() if p is not None),
+                   key=lambda pk: (pk[0], str(pk[1])))
+    m, out, running = len(items), {}, 0.0
+    for i, (p, k) in enumerate(items):
+        running = max(running, min(1.0, (m - i) * p))
+        out[k] = running
+    for k, p in pvalues.items():
+        if p is None:
+            out[k] = None
+    return out
+
+
+def ols_hac(y, X, lag):
+    """
+    最小平方法＋Newey–West（HAC）標準誤。X 不含常數項（會自動加）；一維或二維都可以。
+
+    回傳 {alpha, beta: [...], se: [alpha 的, 各 beta 的], t: [...], r2, n}；
+    做不了（期數太少、有缺值、共線）時各欄是 None，並附 reason。
+    用途：把「超額報酬」拆成 beta（承擔市場起伏）與 alpha（選股能力）——
+    策略報酬對基準報酬迴歸，beta>1 時，多頭裡的超額有一大部分只是槓桿。
+
+    ⚠️ 只用在**不重疊**的逐期報酬（例如持倉模擬每個換股間隔的報酬），lag 取 4 左右即可。
+       重疊持有期的報酬（每 5 日進場、各持有 60 日）會讓 t 嚴重偏大
+       （模擬：真實 alpha=0 時，|t|≥1.96 的誤判率 lag=4 是 28%、lag=11 仍有 17%），
+       這裡的 t 沒有校準，不能拿 1.96 判讀。
+    ⚠️ 有缺值就整段不做：中間刪列會讓 HAC 的相鄰期配錯。
+    """
+    y = np.asarray(y, dtype=float)
+    X = np.asarray(X, dtype=float)
+    if X.ndim == 1:
+        X = X[:, None]
+    n, k = len(y), X.shape[1] + 1
+
+    def _none(reason):
+        return {"alpha": None, "beta": [None] * (k - 1), "se": [None] * k,
+                "t": [None] * k, "r2": None, "n": n, "reason": reason}
+    if X.shape[0] != n:
+        return _none("y 與 X 的期數不同")
+    if not (np.isfinite(y).all() and np.isfinite(X).all()):
+        return _none("序列有缺值")
+    if n <= k + 1:
+        return _none("期數太少")
+    Z = np.column_stack([np.ones(n), X])
+    if np.linalg.matrix_rank(Z) < k:
+        return _none("自變數共線（或是常數）")
+    zz = np.linalg.inv(Z.T @ Z)
+    coef = zz @ Z.T @ y
+    u = y - Z @ coef
+    S = (Z * u[:, None]).T @ (Z * u[:, None])
+    for l in range(1, min(int(lag), n - 1) + 1):
+        w = 1.0 - l / (lag + 1.0)
+        G = (Z[l:] * u[l:, None]).T @ (Z[:-l] * u[:-l, None])
+        S = S + w * (G + G.T)
+    V = zz @ S @ zz
+    se = np.sqrt(np.clip(np.diag(V), 0.0, None))
+    tt = np.where(se > 0, coef / np.where(se > 0, se, 1.0), 0.0)
+    ss = float(((y - y.mean()) ** 2).sum())
+    return {"alpha": float(coef[0]), "beta": [float(c) for c in coef[1:]],
+            "se": [float(v) for v in se], "t": [float(v) for v in tt],
+            "r2": (1.0 - float(u @ u) / ss) if ss > 0 else None, "n": int(n)}
 
 
 def pit_universe(enriched, date, min_history, min_turnover, top_n):

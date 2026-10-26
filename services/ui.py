@@ -198,7 +198,7 @@ def threshold_note(hold_days=20) -> str:
     bar_row = next((r for r in rows if r["hi"] <= BUY_BAR
                     and r["hi"] > BUY_BAR - 10), None)
     bar_txt = ""
-    if bar_row and abs(bar_row.get("t", 0)) < 1.5:
+    if bar_row and not bar_row.get("significant"):      # 校準門檻（trend_bucket_rows 已補上）
         bar_txt = (f"　（{bar_row['range']} 分只有 {bar_row['excess']:+.2f}%、"
                    f"t={bar_row['t']:+.2f}，與 0 無異，故買進線取較保守的 "
                    f"{BUY_BAR:.0f} 分）")
@@ -477,6 +477,16 @@ def health_explainer() -> str:
     所以 HEALTH_BANDS **不需要**跟著調。
     """
     bands = "　→　".join(f"**{lab}** ≥{bar}" for bar, lab, _ in HEALTH_BANDS)
+    from services.evidence import strategy_stats
+    _vparts = []
+    for _h, _lab in ((20, "1個月"), (60, "3個月")):
+        _d = strategy_stats("lowpe", _h)
+        if _d:
+            _tag = ("顯著為負" if (_d.get("significant") and _d["excess"] < 0)
+                    else "方向為負、未達校準門檻" if _d["excess"] < 0 else "為正")
+            _vparts.append(f"持有{_lab} {_d['excess']:+.2f}%（{_tag}）")
+    val_line = ("純低本益比（相對同業便宜）" + "、".join(_vparts) + "（見策略對照表）"
+                if _vparts else "純低本益比的實證見策略對照表")
     return f"""
 **體質分＝五個「賺不賺錢」的因子，不含估值。**
 
@@ -511,7 +521,7 @@ def health_explainer() -> str:
 品質與價值在因子投資裡是**兩個獨立因子**，分開的理由正是它們常常負相關
 ——好公司通常貴。混成一個數字，兩個問題都答不清楚。對本站更有三個理由：
 
-1. **這裡量過估值是負的**：純低本益比持有3個月超額顯著為負（見策略對照表）。
+1. **這裡量過估值是負的**：{val_line}。
    混進來等於讓體質分獎勵一個自己量過會賠錢的因子。實測：
    亞泥品質 39 卻因本益比 9.7 被加到 58，聯發科品質 60 卻因本益比 75 掉到 46。
 2. **估值已經另外顯示**：卡片有獨立的本益比徽章，過熱警示也用本益比判斷。
@@ -560,20 +570,31 @@ def score_legend() -> str:
     _wnote = weight_note_str(True).replace(" + ", "＋").replace(" ", "")
     tr = strategy_stats("trend", 60) or {}
     lp = strategy_stats("lowpe", 60) or {}
+    lp1 = strategy_stats("lowpe", 20) or {}
     ct = strategy_stats("contrarian", 60) or {}
+
+    def _icon(d, neg_icon="⛔"):
+        """✅／⛔ 只給過校準門檻的；沒過就是 🟡。不要依 t 的大小自己判斷。"""
+        if not d or not d.get("significant"):
+            return "🟡"
+        return "✅" if d.get("excess", 0) > 0 else neg_icon
+    lp_icon = "⛔" if any(_icon(d) == "⛔" for d in (lp1, lp)) else "🟡"
     total = get_stats_for_model("綜合強勢(技術)", 20, run="main_3y") or {}
 
     def fmt(d, extra=""):
         if not d:
             return "（無實證資料）"
         sig = "" if d.get("t") is None else f"、t={d['t']:+.2f}"
+        if d.get("t") is not None:
+            sig += ("（顯著）" if d.get("significant") else
+                    f"（未達校準門檻 ±{d['t_crit']:.2f}）" if d.get("t_crit") else "")
         return f"超額 **{d['excess']:+.2f}%**{sig}{extra}"
 
     rows = trend_bucket_rows(60)
     top = rows[-1] if rows else None
-    trend_line = (f"✅ **就是用它**。持有3個月{fmt(tr)}"
+    trend_line = (f"{_icon(tr)} **本站的排序主訊號**。持有3個月{fmt(tr)}"
                   f"、贏大盤 {tr.get('beat_rate', 0):.0f}%"
-                  if tr else "✅ 選股主訊號")
+                  if tr else "★ 選股主訊號")
     if top:
         trend_line += f"；最高分區間（{top['range']}）達 {top['excess']:+.2f}%"
 
@@ -589,11 +610,11 @@ def score_legend() -> str:
 |---|---|---|
 | **趨勢結構分** ★ | 距季線／均線排列／季線斜率在**當日全市場的百分位**。80 分＝趨勢強度贏過八成股票 | {trend_line} |
 | **體質（基本面）** | ROE／營收成長／淨利率／**毛利率（相對同業）**／負債，對照台股實際分位數校準。**不含估值** | 🟡 體質好不代表會漲——這是**風險面**，不是進場時機 |
-| 本益比徽章 | 貴不貴（估值）。刻意與體質分開：好公司通常貴，混在一起兩個問題都答不清 | ⛔ 單獨用會虧錢（見策略對照表的超低本益比） |
+| 本益比徽章 | 貴不貴（估值）。刻意與體質分開：好公司通常貴，混在一起兩個問題都答不清 | {lp_icon} 單獨用不會賺（見下方「本益比」列） |
 | 綜合評分（小字） | {_wnote}。有 35% 是技術分，與趨勢結構分重複計算同一件事 | {total_line} |
-| 潛力分 | 低基期／成長／上漲空間，找「還沒漲的」。**題材已不計分** | ⛔ 持有3個月{fmt(ct)} |
+| 潛力分 | 低基期／成長／上漲空間，找「還沒漲的」。**題材已不計分** | {_icon(ct)} 持有3個月{fmt(ct)} |
 | 極短／短／中 週期評分 | 各持有期的技術強弱（1–3天／1週／1個月） | 🟡 越短週期越弱，僅供參考 |
-| 本益比 | 估值 | ⛔ **單獨用會虧錢**：持有3個月{fmt(lp)} |
+| 本益比 | 估值 | {lp_icon} **單獨用不會賺**：持有1個月{fmt(lp1)}；3個月{fmt(lp)} |
 | 融資使用率 | 籌碼風險 | ⛔ 回測顯示無選股訊號，只當**風險警示**用 |
 
 **結論：選股看「趨勢結構分」，其他都是背景資訊。**
@@ -638,12 +659,16 @@ def strategy_caption(key: str, hold_days: int = 60) -> str:
         return "（尚未納入策略對照回測）"
     rank = [k for k, _ in strategy_ranking(hold_days)].index(key) + 1
     total = len(strategy_ranking(hold_days))
-    good = st["excess"] > 0 and st["t"] >= 1.96
-    bad = st["excess"] < 0 and st["t"] <= -1.96
+    # 顯著與否用校準門檻（strategy_stats 已補上 significant／t_crit），不要寫 1.96
+    good = st["excess"] > 0 and st.get("significant")
+    bad = st["excess"] < 0 and st.get("significant")
     icon = "✅" if good else "⛔" if bad else "🟡"
     lab = {20: "1個月", 40: "2個月", 60: "3個月"}.get(hold_days, f"{hold_days}日")
+    crit = f"（門檻 ±{st['t_crit']:.2f}）" if st.get("t_crit") else ""
+    if st.get("threshold_may_be_low"):
+        crit += "⚠️門檻可能偏低"
     return (f"{icon} 第{rank}/{total}名　持有{lab}超額 **{st['excess']:+.2f}%**"
-            f"　t={st['t']:+.2f}　贏大盤 {st['beat_rate']:.0f}%")
+            f"　t={st['t']:+.2f}{crit}　贏大盤 {st['beat_rate']:.0f}%")
 
 
 def strategy_table(hold_days: int = 60) -> str:
@@ -696,7 +721,7 @@ def cross_evidence(keys, hold_days: int = 60) -> str:
     from services.strategies import STRATEGIES
     label = {s["key"]: s["label"] for s in STRATEGIES}
     n = cross_top_n()
-    lines, any_row, deltas = [], False, []
+    lines, any_row, deltas = [], False, []      # deltas: (差, 顯著與否, 有沒有配對檢定)
     for a, b in combinations(keys, 2):
         c = cross_stats(a, b, hold_days)
         if not c or not c.get("periods"):
@@ -707,12 +732,21 @@ def cross_evidence(keys, hold_days: int = 60) -> str:
         sa = strategy_stats(a, hold_days).get("excess", 0)
         sb = strategy_stats(b, hold_days).get("excess", 0)
         best = max(sa, sb)
-        d = c["excess"] - best
-        deltas.append(d)
+        pv = c.get("paired") or {}
+        if pv.get("mean_diff") is not None:
+            # 同一批日期的逐期差（配對檢定）；沒過校準門檻就不下好壞
+            d, sig = pv["mean_diff"], bool(pv.get("significant"))
+            mark = ("✅" if d > 0 else "⛔") if sig else "—"
+            cell = f"{d:+.2f}% {mark}（p={pv['p_value']:.2f}）"
+            deltas.append((d, sig, True))
+        else:
+            d = c["excess"] - best
+            cell = f"{d:+.2f}%（未經配對檢定）"
+            deltas.append((d, False, False))
         lines.append(
             f"| {label.get(a, a)} ∩ {label.get(b, b)} | {c['periods']} 期"
             f"（平均 {c.get('avg_picks', 0):.1f} 檔）| **{c['excess']:+.2f}%** | "
-            f"{best:+.2f}% | {d:+.2f}% {'✅' if d > 0 else '⛔'} |"
+            f"{best:+.2f}% | {cell} |"
         )
     if not lines:
         return ""
@@ -721,17 +755,17 @@ def cross_evidence(keys, hold_days: int = 60) -> str:
             f"| 組合 | 有交集期數 | 交集超額 | 單獨用較強的那個 | 差異 |\n"
             f"|---|---|---|---|---|\n")
     # 結語由上表的實際差異生成。寫死會出事：不同次回測方向會變號。
-    win = sum(1 for d in deltas if d > 0)
     tot = len(deltas)
-    if tot and win == 0:
-        verdict = ("**這次每一組可測的交集都輸給「單獨用較強的那一個」。**"
-                   "本專案先前也多次量到「多加一層過濾會更差」"
-                   "（族群濾網、低波動濾網、四重確認）。")
-    elif tot and win == tot:
-        verdict = f"**這次 {tot} 組交集全部贏過「單獨用較強的那一個」。**"
+    paired = [x for x in deltas if x[2]]
+    if paired:
+        sw = sum(1 for d, s, _ in paired if s and d > 0)
+        sl = sum(1 for d, s, _ in paired if s and d < 0)
+        verdict = (f"**同一批日期配對檢定下，{len(paired)} 組裡顯著較好 {sw} 組、"
+                   f"顯著較差 {sl} 組，其餘與 0 無法區分。**")
     elif tot:
-        verdict = (f"**這次 {tot} 組裡有 {win} 組贏過「單獨用較強的那一個」、"
-                   f"{tot - win} 組較差。**")
+        win = sum(1 for d, _, _ in deltas if d > 0)
+        verdict = (f"**這次 {tot} 組裡有 {win} 組的平均高於「單獨用較強的那一個」、"
+                   f"{tot - win} 組較低（不同批日期的平均相減，未經配對檢定）。**")
     tail = (f"\n\n{verdict}\n\n"
             "⚠️ 這些數字**跨次執行會變號**（同一組 趨勢∩族群 在兩次回測裡一次較差、"
             "一次較好），交集期數又比單押少，估計本來就比較不穩。"
@@ -886,6 +920,9 @@ def backtest_method_note(hold_days: int = 60) -> str:
             f"（候選 {u.get('pool')} 檔、每期取前 {u.get('per_period_cap')} 檔）。")
     if cv.get("t_stat"):
         lines.append(f"**t 值**：{cv['t_stat']}。")
+    lines.append("**顯著性**：t 要超過模擬校準的門檻才算數（依期數、持有天數、換股間隔而定；"
+                 "持有期重疊時 1.96 太寬鬆）。同時比好幾個策略時，挑出來最好的那個"
+                 "還要再打折（多重檢定沒有校正）。")
     if cv.get("survivorship"):
         lines.append(f"⚠️ **生存者偏誤**：{cv['survivorship']}。")
     return "\n\n".join("・" + x for x in lines)
@@ -923,10 +960,23 @@ def pe_addon_note(strategy_key: str, hold_days: int = 60) -> str:
     if abs(d) < 0.005:
         return ("本策略的篩選條件**本來就是**「本益比低於同業」，"
                 "再疊一次不會改變任何結果。")
-    arrow = "拖低" if d < 0 else "提高"
-    body = (f"這個條件**量得出來**：疊在本策略上，持有{lab}的超額報酬變成 "
-            f"**{a['excess']:+.2f}%**（t={a.get('t', 0):+.2f}），比不加它"
-            f"{arrow} **{abs(d):.2f} 個百分點**，平均選到 {a.get('avg_picks', 0):.1f} 檔。")
+    pv = a.get("paired_vs_base") or {}
+    head = (f"這個條件**量得出來**：疊在本策略上，持有{lab}的超額報酬變成 "
+            f"**{a['excess']:+.2f}%**（t={a.get('t', 0):+.2f}），")
+    if pv.get("mean_diff") is not None:
+        # 同一批日期逐期相減（配對檢定）；沒過校準門檻就不說「拖低／提高」
+        md = pv["mean_diff"]
+        if pv.get("significant"):
+            body = (head + f"同一批日期比不加它{'拖低' if md < 0 else '提高'} "
+                    f"**{abs(md):.2f} 個百分點**（配對 p={pv['p_value']:.2f}）")
+        else:
+            body = (head + f"同一批日期與不加它的差是 {md:+.2f} 個百分點，"
+                    f"**與 0 無法區分**（配對 p={pv['p_value']:.2f}）")
+        body += f"，平均選到 {a.get('avg_picks', 0):.1f} 檔。"
+    else:
+        arrow = "拖低" if d < 0 else "提高"
+        body = (head + f"比不加它{arrow} **{abs(d):.2f} 個百分點**"
+                f"（不同期數的平均相減，未經配對檢定），平均選到 {a.get('avg_picks', 0):.1f} 檔。")
     # ⚠️ 平均檔數太少時，那個「比較好」多半是雜訊，不能就這樣印出去。
     #    實測「漲停動能＋估值門檻」平均只選到 0.6 檔（大部分期別根本選不到），
     #    數字看起來最漂亮，其實是每期押 0~1 檔的結果。

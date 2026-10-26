@@ -32,7 +32,9 @@ from services.price_snapshot import (
     open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
     INPUT_MIN_COVERAGE,
 )
-from services.backtest_stats import t_newey_west, t_stat, nonoverlap
+from services.backtest_stats import (
+    t_newey_west, t_stat, nonoverlap, significance, excess_persistence,
+)
 
 # App 讀的實證檔。先前這支腳本只印不存，於是這個檔案沒有任何程式能重現。
 _OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -573,6 +575,8 @@ def main():
             #    services/backtest_stats），舊算法只留 t_raw 供對照。
             tval = t_newey_west(exc, h / args.every - 1)
             t_raw = t_stat(exc)
+            # 顯著與否用校準門檻（依期數、持有天數、換股間隔模擬），不是 1.96
+            sig_h = significance(tval, len(exc), h, args.every)
             rows.append({
                 "name": m["name"], "n": len(ports),
                 "win": stat.mean(wins),
@@ -580,7 +584,7 @@ def main():
                 "net": stat.mean(ports) - ROUND_TRIP_COST,
                 "exc": stat.mean(exc),
                 "beat": sum(1 for e in exc if e > 0) / len(exc) * 100,
-                "t": tval, "t_raw": round(t_raw, 2),
+                "t": tval, "t_raw": round(t_raw, 2), "sig": sig_h["significant"],
                 "nonoverlap": nonoverlap(exc, h / args.every),
                 "sl_exc": stat.mean(sl_exc), "desc": m["desc"],
             })
@@ -597,11 +601,15 @@ def main():
                 "t_stat": round(tval, 2),
                 "t_raw": round(t_raw, 2),
                 "nonoverlap": nonoverlap(exc, h / args.every),
-                "significant": abs(tval) >= 1.96,
+                "t_crit": sig_h["t_crit"],
+                "p_value": sig_h["p_value"],
+                "significant": sig_h["significant"],
+                # 校準門檻的前提檢查：持有期以外還有自我相關時，門檻可能偏低
+                "persistence": excess_persistence(exc, h, args.every),
                 "excess_with_stoploss": round(stat.mean(sl_exc), 2),
             }
         for r in sorted(rows, key=lambda x: -x["exc"]):
-            sig = "*" if abs(r["t"]) >= 1.96 else " "
+            sig = "*" if r["sig"] else " "
             print(f"{r['name']:<18}{r['n']:>5}{r['win']:>8.1f}%{r['mean']:>9.2f}%"
                   f"{r['net']:>9.2f}%{r['exc']:>9.2f}%{r['beat']:>8.1f}%"
                   f"{r['t']:>6.2f}{sig}{r['sl_exc']:>8.2f}%  {r['desc']}")
@@ -721,7 +729,8 @@ def main():
     print("  · 每個換股日聚合為 1 個觀測（等權買進前N名的組合報酬），避免重疊窗造成樣本灌水")
     print(f"  · 扣成本後 = 組合報酬 − {ROUND_TRIP_COST}%（手續費0.1425%×2 + 證交稅0.3%）")
     print("  · 超額報酬 = 組合報酬 − 當日全體合格股等權報酬；**這才是選股能力的證據**")
-    print("  · t值 ≥1.96 標示 * 代表超額報酬統計上顯著；否則與『運氣』無法區分")
+    print("  · * 代表 t 超過校準門檻（依期數、持有天數、換股間隔模擬；"
+          "重疊視窗下用 1.96 會有一成以上的誤判），沒有 * 就與『運氣』無法區分")
     print("\n重要限制：")
     print("  · 僅檢驗價量核心；基本面與新聞無歷史快照，其貢獻未被驗證")
     print("  · 存活者偏誤：用『現在還在市』的股票回測，已下市/崩壞的公司不在樣本內，結果偏樂觀")
@@ -744,6 +753,7 @@ def main():
         payload = {"meta": {}, "runs": {}}
     payload.setdefault("runs", {})[run_key] = {
         "label": f"{args.years} 年 / 每 {args.every} 交易日換股 / 前 {args.topn} 名",
+        "every": args.every,
         # 資料版本記在**這個 run** 上，不放整份檔案的 meta：其他 run 沒有重算，
         # 放 meta 會替它們的舊數字背書。
         "data_snapshot": snap.describe(),

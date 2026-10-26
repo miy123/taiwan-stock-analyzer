@@ -21,7 +21,7 @@ from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_a
 from services.technical import calculate_indicators
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe,
+    t_stat, t_newey_west, nonoverlap, pit_universe, significance,
 )
 
 MIN_HISTORY = 260
@@ -154,7 +154,7 @@ def main():
            "universe": {"pool": len(codes), "per_period_cap": args.stocks,
                         "selection": "每個取樣日各自用當日往前 20 日的平均成交金額排序取前 N 檔"},
            "caveats": {
-               "t_stat": "t 值為 Newey-West（已修正重疊視窗高估）；t_raw 為未修正的舊算法",
+               "t_stat": ("t 值為 Newey-West（Bartlett kernel，lag = 持有天數/換股間隔 − 1）。它在重疊視窗下仍會偏大，所以顯著與否用模擬校準的門檻（t_crit、p_value），不是 1.96；significant 就是這個判定。同時比好幾個策略時沒有校正多重檢定；`t_raw` 是未修正的舊算法，僅供對照"),
                "survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
                                 "期間內已下市者不在樣本中，數字偏樂觀"),
            }}
@@ -164,12 +164,16 @@ def main():
             series = list(obs[h][b].values())
             if len(series) < 20:
                 continue
+            tnw = t_newey_west(series, h / args.every - 1)
+            sg = significance(tnw, len(series), h, args.every)   # 校準門檻，不是 1.96
             rows.append({
                 "range": f"{b[0]}-{min(b[1], 100)}", "lo": b[0], "hi": min(b[1], 100),
                 "excess": round(float(np.mean(series)), 2),
                 "abs_return": round(float(np.mean(list(absr[h][b].values()))), 2),
                 # 對外一律 Newey-West（重疊視窗）；t_raw 僅供對照
-                "t": round(t_newey_west(series, h / args.every - 1), 2),
+                "t": round(tnw, 2),
+                "t_crit": sg["t_crit"], "p_value": sg["p_value"],
+                "significant": sg["significant"],
                 "t_raw": round(t_stat(series), 2),
                 "nonoverlap": nonoverlap(series, h / args.every),
                 "beat_rate": round(100 * sum(1 for x in series if x > 0) / len(series), 1),

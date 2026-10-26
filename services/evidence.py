@@ -3,18 +3,65 @@
 
 資料來源：backtest_results.json（由 backtest_research.py 產生）。
 重點結論（近3年139期 + 近1年39期，兩期間排名一致）：
-  · 長線／中線的趨勢結構分是唯一穩健有效的訊號（超額報酬顯著為正）
-  · 「低基期／還沒漲」系列（潛力潛伏、攻守兼備）超額報酬**顯著為負**，輸給隨便買
+  · 長線／中線的趨勢結構分方向為正，但改用校準門檻（2026-10-23）後不顯著
+  · 「低基期／還沒漲」系列（潛力潛伏、攻守兼備）方向為負，校準門檻下是否顯著依持有期而定
+    （各處的「顯著」一律由 _calibrated() 現算或讀實證檔，不要寫在說明文字裡）
   · ATR 風報比篩選無效
 因此 App 不應把「潛力潛伏／攻守兼備」當成有實證支持的選股法，需明確標示。
 """
 
 import json
 import os
+import re
+
+from services.backtest_stats import significance
 
 _FILE = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backtest_results.json")
 )
+
+
+# ── 顯著性：一律用校準過的門檻（2026-10-23）────────────────────────────────
+# 畫面上的 ✅／⛔／「顯著」都從這裡來。先前各處寫 `abs(t) >= 1.96`，但專案的
+# Newey-West t 在重疊視窗下會過度拒絕（179 期、持有 60 日時誤判率 14.9%），
+# 正確的門檻依期數、持有天數、換股間隔而定，由 backtest_stats.significance() 模擬算出。
+# 實證檔若已存了 t_crit（新版研究腳本會存），就用存的；舊檔就在這裡現算。
+_EVERY_RE = re.compile(r"每\s*(\d+)\s*交易日")
+
+
+def _calibrated(d: dict, t_key: str, hold_days: int, every) -> dict:
+    """在一筆統計上補 t_crit／p_value／significant（舊檔存的 1.96 判定一併改掉）。"""
+    if not d:
+        return d
+    d = dict(d)
+    if d.get("t_crit") is None:
+        if not every:
+            # 換股間隔不明就不下判定 —— 猜錯間隔，門檻就跟著錯
+            d.update({"t_crit": None, "p_value": None, "significant": False,
+                      "every_unknown": True})
+        else:
+            sig = significance(d.get(t_key), d.get("periods"), hold_days, every)
+            d.update({"t_crit": sig["t_crit"], "p_value": sig["p_value"],
+                      "significant": sig["significant"]})
+    if (d.get("persistence") or {}).get("flag"):
+        d["threshold_may_be_low"] = True      # 持有期以外還有自我相關，見 excess_persistence
+    return d
+
+
+def _run_every(run: str):
+    """
+    backtest_results.json 某個 run 的換股間隔：依序讀 run 的 every、label、method。
+    ⚠️ 不讀整份檔案的 meta —— 那是最近一次執行寫的，套到別的 run 上會猜錯。
+    都讀不到回 None（該 run 就不下顯著判定）。
+    """
+    r = load_evidence().get("runs", {}).get(run, {})
+    if r.get("every"):
+        return int(r["every"])
+    for txt in (r.get("label") or "", r.get("method") or ""):
+        m = _EVERY_RE.search(str(txt))
+        if m:
+            return int(m.group(1))
+    return None
 
 
 # ⚠️ 這裡曾有一份「App 策略鍵 → 回測模型名稱」對照表（STRATEGY_TO_MODEL /
@@ -45,8 +92,9 @@ def get_stats_for_model(model_name, hold_days: int = 20, run: str = "main_3y"):
     if not ev or not model_name:
         return {}
     models = ev.get("runs", {}).get(run, {}).get("models", {})
-    return dict(models.get(model_name, {}).get(str(hold_days), {}) or
-                models.get(model_name, {}).get(hold_days, {}) or {})
+    d = dict(models.get(model_name, {}).get(str(hold_days), {}) or
+             models.get(model_name, {}).get(hold_days, {}) or {})
+    return _calibrated(d, "t_stat", hold_days, _run_every(run))
 
 
 def regime_stats_for_model(model_name, app_regime: str = "neutral") -> dict:
@@ -84,11 +132,12 @@ def all_model_rows(hold_days: int = 20, run: str = "main_3y") -> list:
     """Every backtested model at a holding period, best excess first."""
     ev = load_evidence()
     models = ev.get("runs", {}).get(run, {}).get("models", {})
+    every = _run_every(run)
     rows = []
     for name, hz in models.items():
         d = hz.get(str(hold_days)) or hz.get(hold_days)
         if d:
-            rows.append({"name": name, **d})
+            rows.append({"name": name, **_calibrated(d, "t_stat", hold_days, every)})
     rows.sort(key=lambda r: -r["excess_return"])
     return rows
 
@@ -156,7 +205,7 @@ def horizon_efficacy(key: str) -> dict:
     if not basis:
         return {}
     name = _HORIZON_MODEL.get(key)
-    ts, excs, bits = [], [], []
+    ts, excs, bits, sigs, negs = [], [], [], [], []
     for h in _HORIZON_HOLDS:
         d = get_stats_for_model(name, h)
         if not d:
@@ -164,14 +213,22 @@ def horizon_efficacy(key: str) -> dict:
         t = d.get("t_stat")
         ts.append(t)
         excs.append(d.get("excess_return"))
-        bits.append(f"{_HOLD_LABEL.get(h, str(h))} {d.get('excess_return'):+.2f}%（t={t:+.2f}）")
+        sigs.append(bool(d.get("significant")) and (t or 0) > 0)
+        negs.append(bool(d.get("significant")) and (t or 0) < 0)
+        crit = f"，門檻 ±{d['t_crit']:.2f}" if d.get("t_crit") else ""
+        bits.append(f"{_HOLD_LABEL.get(h, str(h))} {d.get('excess_return'):+.2f}%"
+                    f"（t={t:+.2f}{crit}）")
     if not ts:
         return {"tag": "", "label": "尚未量過", "color": "#78909c",
                 "basis": basis, "note": "這個週期分數還沒有納入回測，效力未知。"}
 
-    sig_pos = sum(1 for t in ts if t is not None and t >= 1.96)
+    sig_pos, sig_neg = sum(sigs), sum(negs)   # 校準門檻（get_stats_for_model 已補上）
     all_pos = all((e or 0) > 0 for e in excs)
-    if sig_pos == len(ts):
+    if sig_pos and sig_neg:
+        tag, label, color = "⚠️", f"方向不一致（{sig_pos} 段顯著為正、{sig_neg} 段顯著為負）", "#ff9800"
+    elif sig_neg:
+        tag, label, color = "⛔", f"{sig_neg}/{len(ts)} 段顯著為負", "#f44336"
+    elif sig_pos == len(ts):
         tag, label, color = "✅", "三段都顯著", "#4caf50"
     elif sig_pos:
         tag, label, color = "✅", f"{sig_pos}/{len(ts)} 段顯著", "#a9e34b"
@@ -180,7 +237,7 @@ def horizon_efficacy(key: str) -> dict:
     else:
         tag, label, color = "🔴", "無預測力", "#f44336"
     note = "、".join(bits)
-    if not sig_pos:
+    if not sig_pos and not sig_neg:
         note += ("　——**沒有任何持有期達到統計顯著**，"
                  "方向可參考但不足以當買賣依據。")
     return {"tag": tag, "label": label, "color": color,
@@ -207,13 +264,10 @@ def load_trend_buckets() -> dict:
 
 
 def trend_bucket_stats(score, hold_days: int = 20) -> dict:
-    """某個趨勢分落在哪個實證區間 → 該區間的歷史超額與勝率。"""
+    """某個趨勢分落在哪個實證區間 → 該區間的歷史超額與勝率（含校準過的顯著性）。"""
     if score is None:
         return {}
-    data = load_trend_buckets().get("buckets", {}).get(str(hold_days))
-    if not data:
-        return {}
-    for row in data["rows"]:
+    for row in trend_bucket_rows(hold_days):
         if row["lo"] <= score < row["hi"] or (row["hi"] >= 100 and score >= row["lo"]):
             return row
     return {}
@@ -231,8 +285,11 @@ def trend_monotonicity(hold_days: int = 20):
 
 
 def trend_bucket_rows(hold_days: int = 20) -> list:
-    data = load_trend_buckets().get("buckets", {}).get(str(hold_days))
-    return data["rows"] if data else []
+    tb = load_trend_buckets()
+    data = tb.get("buckets", {}).get(str(hold_days))
+    if not data:
+        return []
+    return [_calibrated(r, "t", hold_days, tb.get("every")) for r in data["rows"]]
 
 
 # ── 策略對照（strategy_comparison.py 產生）─────────────────────────────────
@@ -255,8 +312,10 @@ def load_strategy_comparison() -> dict:
 
 
 def strategy_stats(key: str, hold_days: int = 60) -> dict:
-    d = load_strategy_comparison().get("strategies", {}).get(key) or {}
-    return d.get(f"h{hold_days}") or {}
+    """某策略某持有期的實證，含校準過的 t_crit／p_value／significant。"""
+    cmp_ = load_strategy_comparison()
+    d = (cmp_.get("strategies", {}).get(key) or {}).get(f"h{hold_days}") or {}
+    return _calibrated(d, "t", hold_days, cmp_.get("every") or 5)
 
 
 def strategy_walk_forward(key: str, hold_days: int = 60) -> dict:
@@ -282,6 +341,8 @@ def cross_stats(key_a: str, key_b: str, hold_days: int = 60) -> dict:
             out = dict(d.get(f"h{hold_days}") or {})
             out["avg_picks"] = d.get("avg_picks")
             out["vs_best_solo_h60"] = d.get("vs_best_solo_h60")
+            # 同一批日期的配對檢定（新版 strategy_comparison 才有；舊檔沒有就是 None）
+            out["paired"] = d.get(f"paired_vs_best_solo_h{hold_days}")
             return out
     return {}
 

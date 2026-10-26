@@ -34,7 +34,7 @@ from services.price_snapshot import (
     INPUT_MIN_COVERAGE,
 )
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe,
+    t_stat, t_newey_west, nonoverlap, pit_universe, significance,
 )
 from services.technical import calculate_indicators, analyze_volume_price
 from services.histdata import (
@@ -472,8 +472,15 @@ def main():
             line += f"+{h}日 {np.mean(res[m][h]) - ROUND_TRIP_COST:>+6.2f}%   "
         print(line)
 
+    def _sig(xs, h):
+        """校準過的門檻與 p 值（依期數、持有天數、換股間隔模擬），不是 1.96。"""
+        s_ = significance(_tnw(xs, args.every, h), len(xs), h, args.every)
+        return {"t_crit": s_["t_crit"], "p_value": s_["p_value"],
+                "significant": s_["significant"]}
+
     out = {
         "data_snapshot": snap.describe(),
+        "every": args.every,
         "frozen_inputs_missing": frozen_inputs_note(),
         "inputs_coverage": {"mgn_dates": round(mgn_grid_cov, 3)},
         "insufficient_inputs": insufficient,
@@ -495,6 +502,7 @@ def main():
                              "t": _tnw(res[m][h], args.every, h),
                              "t_raw": round(_t(res[m][h]), 2),
                              "nonoverlap": nonoverlap(res[m][h], h / args.every),
+                             **_sig(res[m][h], h),
                              "win_rate": 100 * sum(1 for x in res[m][h] if x > 0)
                              / len(res[m][h]),
                              "recent_excess": float(np.mean(res[m][h][cut:]))}
