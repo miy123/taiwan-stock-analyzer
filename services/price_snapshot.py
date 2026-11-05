@@ -179,7 +179,7 @@ def _period_start(ref_date, period):
     raise ValueError(f"不支援的 period：{period!r}（可用 'Ny'、'Nmo'、'max'）")
 
 
-def _to_yf_frame(g):
+def _to_yf_frame(g, with_raw=False):
     """
     長表的一檔 → 與 yfinance `auto_adjust=True` 下載結果同構的 DataFrame。
 
@@ -187,6 +187,10 @@ def _to_yf_frame(g):
     Open/High/Low 乘上 ratio，Close 換成 Adj Close，Volume 不動；
     之後照 yfinance.scrapers.history 丟掉 O/H/L/C/V 全為空值或 0 的列，
     再照 services.universe._do_download 做 dropna(how="all")。
+
+    with_raw=True 時另外回傳**未還原**的收盤（與 DataFrame 同一批列）。
+    ⚠️ 還原價的過去值會被「之後才發的股利」往下調，所以「收盤 × 成交量」這種
+       看絕對金額的量（股票池排序）要用未還原的收盤，否則會用到未來資訊。
     """
     close = g["close"].to_numpy(dtype=float)
     adj = g["adj_close"].to_numpy(dtype=float)
@@ -200,11 +204,17 @@ def _to_yf_frame(g):
          "Volume": g["volume"].to_numpy(dtype=float)},
         index=pd.DatetimeIndex(g["date"].to_numpy(), name="Date"))
     d.columns.name = "Price"
+    raw = close
     vals = d.to_numpy()
     empty = (np.isnan(vals) | (vals == 0)).all(axis=1)
     if empty.any():
         d = d[~empty]
-    return d.dropna(how="all")
+        raw = raw[~empty]
+    out = d.dropna(how="all")
+    if not with_raw:
+        return out
+    keep = d.notna().any(axis=1).to_numpy()
+    return out, pd.Series(raw[keep], index=out.index, name="RawClose")
 
 
 class Snapshot:
@@ -264,6 +274,52 @@ class Snapshot:
             if len(d) >= min_rows and d["Close"].notna().sum() >= min_rows:
                 got[str(code)] = d
         return got
+
+    def raw_closes(self, codes, period="5y", market="listed", min_rows=MIN_ROWS):
+        """
+        {code: 未還原收盤 Series}，與 `history()` 同一批代號、同一批列（索引相同）。
+
+        研究用的價格是還原權值的（股利、分割都調整過），算報酬沒問題；
+        但「收盤 × 成交量」這種絕對金額，過去的值會被之後才發的股利往下調，
+        用它排股票池就是前視。股票池的成交金額要用這裡的未還原收盤。
+        """
+        self._market(market)
+        want = sorted({str(c) for c in codes})
+        if not want:
+            return {}
+        filters = [("code", "in", want)]
+        start = _period_start(self.built_date, period)
+        if start is not None:
+            filters.append(("date", ">=", start))
+        t = pd.read_parquet(self.path / f"prices_{market}.parquet", filters=filters)
+        got = {}
+        for code, g in t.groupby("code", sort=True):
+            d, raw = _to_yf_frame(g, with_raw=True)
+            if len(d) >= min_rows and d["Close"].notna().sum() >= min_rows:
+                got[str(code)] = raw
+        return got
+
+    def zero_volume_counts(self, period="5y", market="listed"):
+        """
+        每個交易日：快照裡**全部**代號中有 K 棒的檔數（has）與其中成交量為 0 的檔數（zero）。
+        回測引擎用它判斷 Yahoo 的資料缺口日 —— 要看全市場，不能只看這次載入的那幾檔，
+        否則用 --pool 只載入少數股票時，缺口日會因為檔數不夠而被誤當成停牌。
+        （與 history() 同一個空列規則：O/H/L/C/V 全為空值或 0 的列不算。）
+        """
+        self._market(market)
+        filters = []
+        start = _period_start(self.built_date, period)
+        if start is not None:
+            filters.append(("date", ">=", start))
+        t = pd.read_parquet(self.path / f"prices_{market}.parquet",
+                            columns=["code", "date", "open", "high", "low", "close", "volume"],
+                            filters=filters or None)
+        vals = t[["open", "high", "low", "close", "volume"]].to_numpy(dtype=float)
+        t = t[~(np.isnan(vals) | (vals == 0)).all(axis=1)]
+        g = t.groupby("date")["volume"]
+        out = pd.DataFrame({"has": g.size(), "zero": g.apply(lambda v: int((v == 0).sum()))})
+        out.index = pd.DatetimeIndex(out.index)
+        return out.sort_index()
 
     def index(self, symbol="^TWII", period="5y"):
         """指數／ETF 的日線（還原權值），格式同 `history()` 的單檔。'0050' 與 '0050.TW' 都可以。"""

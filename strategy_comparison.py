@@ -23,7 +23,14 @@ Point-in-time：本益比用月度 EPS 快照 × 當日股價，**同業中位�
 本益比現算**（`sector.pe_medians`，與 App 同一個實作），不是拿今天的中位數回套；
 漲停由當日價量判定
 （呼叫 `limit_up.streaks_from_closes`，與 App 同一份定義與同一組常數）；
-族群動能由當日往前 60 日報酬算。都沒有用到未來資料。
+族群動能由當日往前 60 日報酬算。
+
+⚠️ 但預設的舊設定（`--universe legacy --forward legacy`）還有兩處用到未來資訊：
+股票池用還原收盤排成交金額（之後才發的股利會把過去的值調低），
+以及「未來 60 列不存在的股票不放進當天排名」。`--universe pit --forward market` 拿掉這兩處；
+預設的收盤成交（訊號日收盤其實買不到，加 `--execution next_open`）、
+以及快照建立當天的上市清單與產業分類（生存者偏誤，見輸出的 caveats）仍在。
+（見 services/backtest_engine）
 """
 
 import argparse
@@ -35,16 +42,11 @@ import numpy as np
 from services.price_snapshot import (
     open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
 )
-from services.technical import calculate_indicators
-from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS, BUY_BAR
-from services.potential import calculate_potential_score
-from services.histdata import build_eps_timeline, pe_from_timeline, cached_dates
-from services.strategies import STRATEGIES, select
-from services.limit_up import streaks_from_closes, MAX_DAYS_AGO, MIN_STREAK
-from services.sector import pe_medians, rel_pe_pct
-from services.strategies import PE_DISCOUNT_PCT
+from services.backtest_engine import ResearchData, LEGACY, EXECUTIONS, UNIVERSES, min_len_for
+from services.scoring import BUY_BAR
+from services.strategies import STRATEGIES, select, PE_DISCOUNT_PCT
 from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe, significance, paired_test, holm,
+    t_stat, t_newey_west, nonoverlap, significance, paired_test, holm,
     excess_persistence,
 )
 from itertools import combinations
@@ -57,27 +59,6 @@ TOPN_DEFAULT = 10
 
 # 統計工具一律走 services/backtest_stats（唯一實作），這裡不再自己寫一份。
 _t, _t_nw, _nonoverlap = t_stat, t_newey_west, nonoverlap
-
-
-def _pct(c, n):
-    if len(c) <= n:
-        return None
-    p = float(c.iloc[-n - 1])
-    return ((float(c.iloc[-1]) / p - 1) * 100) if p else None
-
-
-def _limit_up_at(d, pos):
-    """
-    當日往前看的連日漲停指標 —— **直接呼叫 App 的唯一實作**
-    （`services/limit_up.streaks_from_closes`），不要在這裡再寫一份。
-
-    ⚠️ 這裡原本自己寫了一份：往回看 **10** 日、`is_limit_up = 漲停過就算`、
-       **沒有** recency 條件。而 App 的定義是「15 日內出現過 ≥2 連、且最後一次
-       在 5 個交易日內」（`limit_up.LOOKBACK_DAYS / MIN_STREAK / MAX_DAYS_AGO`）。
-       兩者選出來的根本不是同一批股票，於是畫面上那個「漲停動能」的實證數字，
-       量的並不是 App 實際在跑的策略——正是本模組開頭警告的「複製一份就會漂移」。
-    """
-    return streaks_from_closes(d["Close"].iloc[:pos + 1])
 
 
 def main():
@@ -98,8 +79,25 @@ def main():
     ap.add_argument("--years", type=float, default=5.0)
     ap.add_argument("--topn", type=int, default=TOPN_DEFAULT)
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    # 第 3 步加的選項（services/backtest_engine）。預設是**舊設定**，逐位元重現既有結果；
+    # 第 5 步重算證據檔時才換成新設定，換的時候一次只換一個，才量得出各自的影響。
+    ap.add_argument("--universe", choices=UNIVERSES, default=LEGACY["universe"],
+                    help="股票池：legacy＝還原收盤 × 20 日均量排名（舊；過去的值會被之後的股利調低），"
+                         "pit＝未還原收盤（不看未來）")
+    ap.add_argument("--execution", choices=EXECUTIONS, default=LEGACY["execution"],
+                    help="成交時點：close＝訊號日收盤（舊）、next_open＝次日開盤、next_close＝次日收盤")
+    ap.add_argument("--forward", choices=("legacy", "market"), default="legacy",
+                    help="持有期報酬：legacy＝該股自己的第 h 列，而且未來 h 列不存在的股票"
+                         "不放進當天的排名（用到未來資訊）；market＝大盤日曆第 h 天、不看未來"
+                         "（收盤成交時停牌沿用最後價；次日成交時順延到之後第一個有成交的交易日）")
+    ap.add_argument("--phase", type=int, default=0,
+                    help="換股起始日相位（0 ~ every−1）。只跑一個相位等於只抽一條路徑")
     add_snapshot_arg(ap)
     args = ap.parse_args()
+    if args.forward == "legacy" and args.execution != "close":
+        ap.error("--forward legacy 只支援 --execution close（舊做法）；其他成交時點請用 --forward market")
+    if not 0 <= args.phase < args.every:
+        ap.error(f"--phase 要在 0 ~ {args.every - 1}（--every {args.every}）")
 
     print(f"設定: 前{args.stocks}檔 / 每{args.every}日換股 / 近{args.years}年 / "
           f"選前{args.topn}名\n")
@@ -108,40 +106,24 @@ def main():
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
+    # 資料、換股日、股票池、每日訊號與持有期報酬一律走共用引擎（services/backtest_engine），
+    # 不再在這裡自己寫一份迴圈 —— 同一套程式也給 portfolio_sim 用。
+    data = ResearchData.load(snap, period="5y", pool=args.pool,
+                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
     codes = snap.pool(args.pool)
-    frames = snap.history(codes, period="5y")
-    enriched = {}
-    for c, d in frames.items():
-        if len(d) >= MIN_HISTORY + max(FWD):
-            try:
-                enriched[c] = calculate_indicators(d)
-            except Exception:
-                pass
-    print(f"可用 {len(enriched)} 檔")
+    print(f"可用 {len(data.enriched)} 檔")
 
     import pandas as pd
 
-    def close_on(code, ds):
-        df = enriched.get(code)
-        if df is None or df.empty:
-            return None
-        sub = df.loc[:pd.Timestamp(f"{ds[:4]}-{ds[4:6]}-{ds[6:]}")]
-        return float(sub["Close"].iloc[-1]) if len(sub) else None
+    val_dates = data.val_dates           # 價格快照裡凍結的估值快照日期
+    print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {len(data.eps_timeline)} 檔\n")
 
-    val_dates = cached_dates("val")      # 價格快照裡凍結的估值快照日期
-    eps_tl = build_eps_timeline(val_dates, close_on)
-    print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {len(eps_tl)} 檔\n")
-
-    common = None
-    for d in enriched.values():
-        common = d.index if common is None else common.union(d.index)
-    common = common.sort_values()
-    start_i = max(MIN_HISTORY, len(common) - int(args.years * 252))
+    common = data.common
+    rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase)
     end_i = len(common) - max(FWD) - 1
-    rebal = list(range(start_i, end_i, args.every))
-    print(f"換股日 {len(rebal)} 個（{common[start_i].date()} ~ {common[end_i].date()}）\n")
+    print(f"換股日 {len(rebal)} 個（{common[rebal[0]].date()} ~ {common[end_i].date()}）"
+          f"　股票池 {args.universe}／成交 {args.execution}／持有期 {args.forward}／相位 {args.phase}\n")
 
-    imap = snap.industry_map()
     keys = [s["key"] for s in STRATEGIES]
     # 交叉篩選：同時擠進兩個策略前 N 名的股票。使用者會用這個選股，
     # 那就必須知道它到底有沒有比單一策略好——本專案已三次驗證「多加一層過濾更差」，
@@ -172,67 +154,22 @@ def main():
         #    前視偏誤：2023 年冷門、後來才變熱門的股票會被放進池子，而
         #    「後來變熱門」常常就是因為它漲了很多。現在改成每個換股日各自用
         #    當日往前 20 日的平均成交金額排序取前 `--stocks` 檔。
-        cand = pit_universe(enriched, date, MIN_HISTORY,
-                            args.min_turnover, args.stocks)
-
-        rows, facts = [], []
-        for _to, code, pos in cand:
-            d = enriched[code]
-            sl = d.iloc[:pos + 1]
-            close = float(sl["Close"].iloc[-1])
-            fwd, ok = {}, True
-            for h in FWD:
-                if pos + h >= len(d):
-                    ok = False
-                    break
-                fwd[h] = (float(d["Close"].iloc[pos + h]) / close - 1) * 100
-            if not ok:
+        cand = data.universe(date, args.stocks, args.min_turnover, mode=args.universe)
+        # 當日訊號：與 App 同一套函式。舊做法要求「未來 max(FWD) 列都存在」才放進排名，
+        # 那用到了未來資訊；--forward market 就不看未來。
+        rows = data.rows(date, cand, potential=True, pe=True, limitup=True,
+                         require_future=(max(FWD) if args.forward == "legacy" else 0))
+        kept = []
+        for r in rows:
+            f = data.forward_returns(r, di, FWD, execution=args.execution,
+                                     calendar="own" if args.forward == "legacy" else "market")
+            if f is None:
                 continue
-            try:
-                pot = calculate_potential_score(
-                    sl, {}, {}, 50, {"positive": [], "negative": []}, None)
-            except Exception:
-                continue
-            lu = _limit_up_at(d, pos)
-            rows.append({
-                "stock_id": code,
-                "pe_ratio": pe_from_timeline(eps_tl, code, ds, close),
-                "potential": pot,
-                # 判定條件與 App 逐字相同（universe.scan_universe 也是這兩行）
-                "is_limit_up": (lu["max_streak"] >= MIN_STREAK
-                                and lu["last_days_ago"] <= MAX_DAYS_AGO),
-                "max_streak": lu["max_streak"],
-                # 純動能（近 N 日報酬）—— 診斷欄位。修正後的 backtest_research 裡
-                # 動能類的平均超額最高，但那是**另一個 run**，不能跨 run 比。
-                # 帶在 row 上，才能把它當候選策略放進同一批換股日測。
-                "mom250": _pct(sl["Close"], 250),
-                "mom60": _pct(sl["Close"], 60),
-                "total_score": 50,          # 綜合評分無法還原（含新聞/基本面），給中性值
-                "_fwd": fwd,
-            })
-            facts.append(raw_factors(sl))
-
+            r["_fwd"] = f
+            kept.append(r)
+        rows = kept
         if len(rows) < 50:
             continue
-        # 連續趨勢分：與 App 完全同一套（當日橫斷面百分位）
-        ranks = {f: pct_rank_column([x.get(f) for x in facts])
-                 for f in FACTOR_WEIGHTS}
-        tw = sum(FACTOR_WEIGHTS.values())
-        for i, r in enumerate(rows):
-            r["trend_score"] = sum(ranks[f][i] * w
-                                   for f, w in FACTOR_WEIGHTS.items()) / tw
-            r["above_ma120"] = facts[i].get("dist_ma120")
-
-        # 相對同業的本益比 —— 和趨勢分一樣是**當日橫斷面**，所以也只能等
-        # 這一天的 rows 都建好才算得出來。用的是同一天的 point-in-time 本益比
-        # （月度 EPS 快照 × 當日股價），沒有前視偏誤。
-        # 分組與中位數走 `sector.pe_medians()`，與 App 即時路徑同一個實作。
-        med = pe_medians({r["stock_id"]: r["pe_ratio"] for r in rows})
-        for r in rows:
-            ind = (imap.get(r["stock_id"]) or {}).get("name")
-            row_med = med.get(ind) or {}
-            r["pe_peer"] = ({"industry": ind, **row_med} if row_med else {})
-            r["pe_rel_pct"] = rel_pe_pct(r["pe_ratio"], row_med.get("median"))
 
         dates_used.append(date)
         bench = {h: float(np.mean([r["_fwd"][h] for r in rows])) for h in FWD}
@@ -457,6 +394,8 @@ def main():
 
     payload = {
         "data_snapshot": snap.describe(),
+        "engine": {"universe": args.universe, "execution": args.execution,
+                   "forward": args.forward, "phase": args.phase},
         "frozen_inputs_missing": frozen_inputs_note(),
         "eps_timeline_last": val_dates[-1] if val_dates else None,
         "generated_periods": len(dates_used),

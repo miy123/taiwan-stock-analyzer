@@ -19,37 +19,37 @@
 一次把最細的網格（每 5 個交易日）算好，粗網格直接取子集——所以測 5 種換股頻率
 只付一次計算成本。成本只對**真正換掉的部位**收取：
 賣出 0.1425%+0.3%（證交稅）、買進 0.1425%，換掉比例 f 就付 f × 0.585%。
+（`--reweight drift` 時改成依權重調整量收費，留著的股票被調回等權的那部分也要付。）
 
 基準：同一批可投資股票的等權組合，同樣的日期換股，**不收成本**
 （對策略不利，是刻意的——寧可低估自己）。
+
+資料、股票池、成交價與模擬都在 services/backtest_engine；命令列預設是舊設定，
+各選項的意思見 `--help` 與該模組的說明。
 """
 
 import argparse
 import json
 import os
+import sys
 
 import numpy as np
 
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
-from services.technical import calculate_indicators
-from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS
-from services.strategies import STRATEGIES, select
-from services.backtest_stats import pit_universe
+from services.strategies import STRATEGIES
 from services.scoring import BUY_BAR
+# 資料、網格評分、基準與持倉模擬一律走共用引擎（與 strategy_comparison 同一套）
+from services.backtest_engine import (
+    ResearchData, score_grid, benchmark as engine_benchmark, simulate as engine_simulate,
+    max_drawdown, LEGACY, EXECUTIONS, UNIVERSES, MISSINGS, REWEIGHTS, MARKS, min_len_for,
+    SELL_COST, BUY_COST, ROUND_TRIP_COST,
+)
 
 MIN_HISTORY = 260
-SELL_COST = 0.1425 + 0.3      # 手續費 + 證交稅（賣出才課）
-BUY_COST = 0.1425
-ROUND_TRIP = SELL_COST + BUY_COST      # 0.585%
+ROUND_TRIP = ROUND_TRIP_COST      # 0.585%：賣出 0.4425%（含證交稅）＋買進 0.1425%
 
 
-def _max_drawdown(curve):
-    """最大回檔（%）—— 抱不抱得住比年化報酬更決定真實績效。"""
-    peak, mdd = curve[0], 0.0
-    for v in curve:
-        peak = max(peak, v)
-        mdd = min(mdd, v / peak - 1)
-    return mdd * 100
+_max_drawdown = max_drawdown      # 最大回檔（%），算法在 services/backtest_engine
 
 
 def main():
@@ -61,8 +61,32 @@ def main():
     ap.add_argument("--grid", type=int, default=5, help="最細的換股網格（交易日）")
     ap.add_argument("--strategy", default="trend")
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    # 第 3 步加的選項（services/backtest_engine）。預設是**舊設定**，逐位元重現既有結果；
+    # 第 6 步重算時才換成新設定，一次換一個，才量得出各自的影響。
+    ap.add_argument("--universe", choices=UNIVERSES, default=LEGACY["universe"],
+                    help="股票池：legacy＝還原收盤 × 20 日均量排名、每檔要 320 列以上（舊；用到未來）；"
+                         "pit＝未還原收盤、當天滿 260 列就算")
+    ap.add_argument("--execution", choices=EXECUTIONS, default=LEGACY["execution"],
+                    help="成交時點：close＝網格日收盤（舊）、next_open＝次日開盤、next_close＝次日收盤"
+                         "（次日成交遇到停牌或零成交就順延到之後第一個有成交的交易日）")
+    ap.add_argument("--missing", choices=MISSINGS, default=LEGACY["missing"],
+                    help="持股的價格：drop＝只用下一期仍在股票池的收盤，跌出池子那段報酬丟掉（舊，"
+                         "等於用期末的成員資格篩選報酬）；own＝用該股自己的價格")
+    ap.add_argument("--reweight", choices=REWEIGHTS, default=LEGACY["reweight"],
+                    help="權重：free＝每個網格點免費重設成等權（舊）；drift＝持有期間漂移、"
+                         "換股時依權重調整量收成本")
+    ap.add_argument("--mark", choices=MARKS, default=LEGACY["mark"],
+                    help="淨值取樣：grid＝只在網格點（舊，回檔會被低估）；daily＝逐日按市值")
+    ap.add_argument("--phase", type=int, default=0,
+                    help="網格起始日相位（0 ~ grid−1）。只跑一個相位等於只抽一條路徑")
     add_snapshot_arg(ap)
     args = ap.parse_args()
+    if args.missing == "drop" and (args.execution != "close" or args.reweight != "free"
+                                   or args.mark != "grid"):
+        ap.error("--missing drop（舊做法）只能配 --execution close、--reweight free、--mark grid："
+                 "其他組合會用不同的規則處理同一筆缺價。要換設定請先加 --missing own")
+    if not 0 <= args.phase < args.grid:
+        ap.error(f"--phase 要在 0 ~ {args.grid - 1}（--grid {args.grid}）")
 
     sdef = next(s for s in STRATEGIES if s["key"] == args.strategy)
     print(f"策略：{sdef['label']}　選前 {args.topn} 名　近 {args.years} 年\n")
@@ -71,81 +95,36 @@ def main():
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
-    frames = snap.history(snap.pool(args.pool), period="5y")
-    enriched = {}
-    for c, d in frames.items():
-        if len(d) >= MIN_HISTORY + 60:
-            try:
-                enriched[c] = calculate_indicators(d)
-            except Exception:
-                pass
-    print(f"可用 {len(enriched)} 檔")
+    data = ResearchData.load(snap, period="5y", pool=args.pool,
+                             min_len=min_len_for(args.universe, MIN_HISTORY + 60))
+    print(f"可用 {len(data.enriched)} 檔")
+    common = data.common
+    grid = data.grid(args.years, args.grid, fwd_max=0, phase=args.phase)
+    print(f"網格 {len(grid)} 點（{common[grid[0]].date()} ~ {common[grid[-1]].date()}）"
+          f"　股票池 {args.universe}／成交 {args.execution}／缺價 {args.missing}／權重 {args.reweight}"
+          f"／回檔 {args.mark}／相位 {args.phase}\n")
 
-    common = None
-    for d in enriched.values():
-        common = d.index if common is None else common.union(d.index)
-    common = common.sort_values()
-    start_i = max(MIN_HISTORY, len(common) - int(args.years * 252))
-    grid = list(range(start_i, len(common) - 1, args.grid))
-    print(f"網格 {len(grid)} 點（{common[grid[0]].date()} ~ {common[grid[-1]].date()}）\n")
-
-    # ── 一次算好每個網格點的「選中名單」與「當日全池收盤」──────────────────
-    picks_at, universe_at, close_at, rank_at, score_at = [], [], [], [], []
+    # ── 一次算好每個網格點的股票池、選中名單、完整排序與分數 ──────────────
     ctx = {"buy_bar": 58, "horizon_key": None, "trend_bar": 50}
-    for k, di in enumerate(grid):
-        date = common[di]
-        if k % 20 == 0:
-            print(f"  評分 {k}/{len(grid)}  {date.date()}", flush=True)
-        cand = pit_universe(enriched, date, MIN_HISTORY,
-                            args.min_turnover, args.stocks)
-        rows, facts, closes = [], [], {}
-        for _to, code, pos in cand:
-            sl = enriched[code].iloc[:pos + 1]
-            closes[code] = float(sl["Close"].iloc[-1])
-            rows.append({"stock_id": code, "mom250": _pct(sl["Close"], 250),
-                         "potential": {}, "pe_ratio": None, "is_limit_up": False,
-                         "max_streak": 0, "total_score": 50})
-            facts.append(raw_factors(sl))
-        if len(rows) < 50:
-            picks_at.append(None); universe_at.append(None); close_at.append(None)
-            rank_at.append(None); score_at.append(None)
-            continue
-        ranks = {f: pct_rank_column([x.get(f) for x in facts]) for f in FACTOR_WEIGHTS}
-        tw = sum(FACTOR_WEIGHTS.values())
-        for i, r in enumerate(rows):
-            r["trend_score"] = sum(ranks[f][i] * w for f, w in FACTOR_WEIGHTS.items()) / tw
-        try:
-            sel = select(sdef, rows, ctx)[:args.topn]
-        except Exception:
-            sel = []
-        picks_at.append([r["stock_id"] for r in sel])
-        universe_at.append([r["stock_id"] for r in rows])
-        close_at.append(closes)
-        # 出場規則要用到「這一天的完整排序與分數」，不是只有前 N 名
-        ordered = sorted(rows, key=lambda r: -r.get("trend_score", 0))
-        rank_at.append({r["stock_id"]: i for i, r in enumerate(ordered)})
-        score_at.append({r["stock_id"]: r.get("trend_score", 0) for r in rows})
-
-    # ── 共用：一段期間內等權持有這批股票的報酬 ────────────────────────────
-    def _ret(codes, a, b):
-        rs = []
-        for code in codes:
-            p0 = (close_at[a] or {}).get(code)
-            p1 = (close_at[b] or {}).get(code)
-            if p0 and p1:
-                rs.append(p1 / p0 - 1)
-        return float(np.mean(rs)) if rs else 0.0
+    # 趨勢分只需要價格；其他策略要潛力分（族群、低基期）、本益比、漲停 —— 不算的話它們
+    # 一檔都選不到，整條淨值就是空倉（曾經就這樣靜靜輸出「超額」= −基準年化報酬，
+    # 預設 3.9 年是 −31.5%）。
+    # 趨勢分維持不算：算潛力分失敗的股票會被剔除，股票池就跟舊結果不同了。
+    rows_kw = {} if args.strategy == "trend" else dict(potential=True, pe=True, limitup=True)
+    book = score_grid(data, grid, sdef, ctx, topn=args.topn, stocks=args.stocks,
+                      min_turnover=args.min_turnover, rows_kw=rows_kw, universe=args.universe,
+                      progress=lambda k, n, d: print(f"  評分 {k}/{n}  {d.date()}", flush=True))
+    if not any(b and b["picks"] for b in book):
+        sys.exit(f"❌ 策略 {args.strategy} 在每個網格點都選不到股票，模擬沒有意義（沒有寫出結果）")
 
     years = (common[grid[-1]] - common[grid[0]]).days / 365.25
+    sim_kw = dict(execution=args.execution, missing=args.missing,
+                  reweight=args.reweight, mark=args.mark)
 
     # 基準只跟網格有關，與換股頻率／出場規則無關 —— 算一次就好。
-    # （先前每個 step、每個 offset 各算一遍，同樣的結果算了 27 次。）
-    bench_eq, bcurve = 1.0, [1.0]
-    for k in range(len(grid) - 1):
-        if picks_at[k] is None or close_at[k] is None or close_at[k + 1] is None:
-            continue
-        bench_eq *= (1 + _ret(universe_at[k] or [], k, k + 1))
-        bcurve.append(bench_eq)
+    bench = engine_benchmark(data, grid, book, execution=args.execution,
+                             missing=args.missing, mark=args.mark)
+    bench_eq, bcurve = bench["eq"], bench["curve_daily"]
     bench_mdd = _max_drawdown(bcurve)
 
     def _ann(eq):
@@ -159,85 +138,20 @@ def main():
 
     def _simulate(step, offset=0, exit_mode="rank", hold_days=None, buf_mult=2):
         """
-        跑一條淨值曲線。
-
-        exit_mode：
-          rank   —— 只持有當期前 N 名（＝單純每 step 換股一次）
-          buffer —— 掉出前 buf_mult×N 名才賣
-          bar    —— 跌破買進線才賣
-          time   —— **持滿 hold_days 個交易日就賣**
-
-        ⚠️ `time` 的實作曾經是錯的：到期的部位從 keep 拿掉之後，
-           又被「補滿前 N 名」那一步原封不動加回來，而且 `entered` 用
-           `setdefault` 沒有重設進場日，於是它**永遠不會真的被賣掉**。
-           量出來的「滿 60 日就賣」其實是「至少鎖 60 日、之後只要還在前 N 名
-           就一直抱」——兩種規則都不是。症狀是中位持有天數**剛好等於**
-           hold_days（同期 rank 規則是 20 日），正常的時間出場不可能這麼整齊。
-           現在到期就真的賣掉，而且**當期不補回同一檔**，否則只是左手換右手付稅。
+        跑一條淨值曲線 —— 算法在 `backtest_engine.simulate`（含 `time` 出場「到期真的賣、
+        當期不補回同一檔」的修正、開倉只付買進成本、右設限的未平倉統計）。
         """
-        held, eq, cost_sum = [], 1.0, 0.0
-        sold_f, bought_f = [], []
-        entered, curve, lives = {}, [1.0], []
-
-        for k in range(len(grid) - 1):
-            if picks_at[k] is None or close_at[k] is None or close_at[k + 1] is None:
-                continue
-            if k >= offset and (k - offset) % step == 0 and picks_at[k]:
-                top = picks_at[k]
-                expired = set()
-                if exit_mode == "rank":
-                    keep = [c for c in held if c in top]
-                elif exit_mode == "buffer":
-                    lim = args.topn * buf_mult
-                    keep = [c for c in held if (rank_at[k] or {}).get(c, 10**9) < lim]
-                elif exit_mode == "bar":
-                    keep = [c for c in held if (score_at[k] or {}).get(c, 0) >= BUY_BAR]
-                elif exit_mode == "time":
-                    keep, expired = [], set()
-                    for c in held:
-                        if (k - entered.get(c, k)) * args.grid >= hold_days:
-                            expired.add(c)          # 到期：真的賣掉
-                        else:
-                            keep.append(c)
-                else:
-                    keep = []
-                # 到期的這一期不補回來，否則等於原地換手只付稅
-                fill = [c for c in top if c not in keep and c not in expired]
-                new_set = (keep + fill)[:args.topn]
-
-                sold = [c for c in held if c not in new_set]
-                bought = [c for c in new_set if c not in held]
-                n = max(len(new_set), 1)
-                sf, bf = len(sold) / n, len(bought) / n
-                sold_f.append(sf); bought_f.append(bf)
-                # ⚠️ 開倉那一次只有買進成本：證交稅是**賣出**才課的。
-                #    先前一律用 round trip，等於對一個從沒持有過的部位課了賣出稅。
-                cost = (sf * SELL_COST + bf * BUY_COST) / 100
-                eq *= (1 - cost); cost_sum += cost
-
-                for c in sold:
-                    lives.append((k - entered.pop(c, k)) * args.grid)
-                for c in new_set:
-                    entered.setdefault(c, k)
-                held = new_set
-            if held:
-                eq *= (1 + _ret(held, k, k + 1))
-            curve.append(eq)
-
-        # ⚠️ 右設限：模擬結束時還開著的部位必然是活最久的那些，
-        #    只統計已平倉的會讓中位持有天數偏低。把兩個數字都報出來。
-        open_n = len(entered)
-        return {"eq": eq, "cost": cost_sum, "curve": curve, "lives": lives,
-                "turnover": float(np.mean([(s + b) / 2 for s, b in
-                                           zip(sold_f, bought_f)])) if sold_f else 0.0,
-                "rebalances": len(sold_f), "open_at_end": open_n}
+        return engine_simulate(data, grid, book, step=step, offset=offset,
+                               exit_mode=exit_mode, hold_days=hold_days, buf_mult=buf_mult,
+                               topn=args.topn, grid_days=args.grid, buy_bar=BUY_BAR, **sim_kw)
 
     def _med_days(lives):
         return float(np.median(lives)) if lives else None
 
     # ── 換股頻率 ──────────────────────────────────────────────────────────
     print("\n" + "=" * 100)
-    print("實際操作模擬：成本只對換掉的部位收取，基準為同池等權（不收成本）")
+    print("實際操作模擬：成本只對換掉的部位收取" + ("（含調回等權的部分）" if args.reweight == "drift" else "")
+          + "，基準為同池等權（不收成本）")
     print("=" * 100)
     print(f"{'換股頻率':<13}{'換手':>6}{'成本':>7}{'策略報酬(中位)':>15}"
           f"{'年化超額 中位':>14}{'[所有起始位移]':>22}{'最大回檔':>9}")
@@ -249,7 +163,7 @@ def main():
             continue
         anns = [a for a in (_ann(r["eq"]) for r in runs) if a is not None]
         tots = [(r["eq"] - 1) * 100 for r in runs]
-        mdds = [_max_drawdown(r["curve"]) for r in runs]
+        mdds = [_max_drawdown(r["curve_daily"]) for r in runs]
         label = f"每 {args.grid * step} 交易日"
         ann_txt = (f"{np.median(anns):>13.1f}%"
                    f"{'[' + f'{min(anns):+.1f} ~ {max(anns):+.1f}' + ']':>22}"
@@ -291,7 +205,7 @@ def main():
         if not runs:
             continue
         anns = [a for a in (_ann(r["eq"]) for r in runs) if a is not None]
-        mdds = [_max_drawdown(r["curve"]) for r in runs]
+        mdds = [_max_drawdown(r["curve_daily"]) for r in runs]
         lives = [x for r in runs for x in r["lives"]]
         med = _med_days(lives)
         rng = (f"[{min(anns):+.1f} ~ {max(anns):+.1f}]" if anns else "—")
@@ -325,11 +239,17 @@ def main():
           "所以這個數字是偏低的（右設限）。")
 
     print("\n讀表說明：")
-    print("  · 換手 = 每次換股時，前 N 名裡有多少比例換掉（買賣兩邊取平均）")
+    if args.reweight == "drift":
+        print("  · 換手 = 每次換股時賣出與買進的權重（買賣兩邊取平均），包含把留著的股票調回等權")
+    else:
+        print("  · 換手 = 每次換股時，前 N 名裡有多少比例換掉（買賣兩邊取平均）")
     print(f"  · 成本 = 賣出比例 × {SELL_COST}%（含證交稅）＋ 買進比例 × {BUY_COST}%。"
           "開倉那一次只付買進成本")
     print("  · 基準 = 同一批可投資股票等權，同日換股但**不收成本**（刻意對策略不利）")
-    print("  · 最大回檔在**每個網格點**按市值計算，不是只在換股日取樣")
+    if args.mark == "daily":
+        print("  · 最大回檔**逐日**按市值計算")
+    else:
+        print("  · 最大回檔在**每個網格點**按市值計算，不是只在換股日取樣（網格點之間的低點看不到）")
     print("  · ⚠️ 每個頻率與每個出場規則都把**所有起始位移**跑過。")
     print("       看範圍再看中位數——如果範圍互相重疊，代表那個差異是雜訊。")
     if years < 1.0:
@@ -337,6 +257,9 @@ def main():
               "放大成長多部位不可能出現的數字）")
     payload = {
         "data_snapshot": snap.describe(),
+        "engine": {"universe": args.universe, "execution": args.execution,
+                   "missing": args.missing, "reweight": args.reweight, "mark": args.mark,
+                   "phase": args.phase},
         "strategy": args.strategy, "topn": args.topn,
         "years": round(years, 2), "grid": args.grid,
         # 基準一起存檔：畫面要講「策略回檔 X% 而基準只有 Y%」時才有得讀，
@@ -352,13 +275,6 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n已存出 {out_path}")
-
-
-def _pct(c, n):
-    if len(c) <= n:
-        return None
-    p = float(c.iloc[-n - 1])
-    return ((float(c.iloc[-1]) / p - 1) * 100) if p else None
 
 
 if __name__ == "__main__":

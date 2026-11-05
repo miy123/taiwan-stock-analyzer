@@ -382,7 +382,8 @@ def ols_hac(y, X, lag):
             "r2": (1.0 - float(u @ u) / ss) if ss > 0 else None, "n": int(n)}
 
 
-def pit_universe(enriched, date, min_history, min_turnover, top_n):
+def pit_universe(enriched, date, min_history, min_turnover, top_n, price=None, skip_halted=False,
+                 gap_days=None):
     """
     **當日**的可投資範圍 —— 回傳 [(turnover, code, pos), ...]，已依成交金額排序。
 
@@ -395,6 +396,15 @@ def pit_universe(enriched, date, min_history, min_turnover, top_n):
 
     `pos` 是該檔在自己 DataFrame 裡對應這一天的列號，呼叫端直接用，
     不必再 searchsorted 一次。
+
+    price：{代號: 收盤 Series}（與 enriched 同一批列），給了就用它算成交金額。
+    ⚠️ 研究用的 `Close` 是還原權值的，過去的值會被**之後才發的股利**往下調，
+       所以用它排名次，等於用到了未來資訊（高股息股在發息前就被擠出前 N 名）。
+       回測引擎的新設定會傳未還原的收盤進來；不傳就是舊做法（還原收盤）。
+
+    skip_halted=True：當天成交量為 0 的股票不算（Yahoo 把停牌日補成量為 0 的平盤 K 棒，
+    所以停牌不會觸發上面「超過 7 天」的規則；收盤時就看得到它今天沒有成交）。
+    gap_days 裡的日子例外：那是 Yahoo 漏了一整批股票的資料，不是停牌（見 backtest_engine.ResearchData.gap_days）。
     """
     cand = []
     for code, d in enriched.items():
@@ -407,7 +417,11 @@ def pit_universe(enriched, date, min_history, min_turnover, top_n):
         v20 = d["Vol_MA20"].iloc[pos] if "Vol_MA20" in d else None
         if v20 != v20 or not v20:
             continue
-        to = float(d["Close"].iloc[pos]) * float(v20)
+        if (skip_halted and "Volume" in d and float(d["Volume"].iloc[pos]) == 0
+                and not (gap_days and d.index[pos] in gap_days)):
+            continue
+        px = d["Close"] if price is None else price[code]
+        to = float(px.iloc[pos]) * float(v20)
         if to < min_turnover:
             continue
         cand.append((to, code, pos))

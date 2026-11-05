@@ -211,11 +211,11 @@ def pe_medians(pe_by_code, min_n=None) -> dict:
     {產業: {median, n}} —— 由「一批本益比」算各產業中位數。
 
     **即時與回測共用這一個實作**：`industry_pe()` 餵今天的官方快照，
-    `strategy_comparison.py` 餵每個換股日的 point-in-time 本益比。
+    回測引擎（`backtest_engine.ResearchData.rows`）餵每個換股日的 point-in-time 本益比。
     兩邊因此用同一套清理規則（排除非正值與 >_PE_CAP 倍）與同一個 `PEER_MIN_N`。
 
     ⚠️ 不要在回測裡自己再寫一份 —— 漲停的定義就是這樣漂移掉的
-    （見 `strategy_comparison._limit_up_at` 與第五輪稽核）。
+    （回測曾自己寫一份漲停判斷，見第五輪稽核；現在走 `backtest_engine.limit_up_at`）。
     """
     return _median_by_industry(
         {c: (p if (p is not None and 0 < p <= _PE_CAP) else None)
