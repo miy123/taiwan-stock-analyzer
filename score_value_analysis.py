@@ -17,10 +17,12 @@
 """
 
 import argparse
+import sys
 from collections import defaultdict
 
 import numpy as np
 
+from services import trial_ledger as ledger
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.backtest_stats import t_newey_west, t_crit
 from services.technical import calculate_indicators, calculate_horizon_scores
@@ -125,6 +127,7 @@ def main():
             for sc, xs in per_score[h].items():
                 obs[h][sc][date] = float(np.mean(xs))
 
+    cells = []                          # 試驗紀錄簿：這支只印不存，印出來的檢定逐格記下
     print("\n" + "=" * 78)
     print("長線分「每個分數值」的後續超額報酬（vs 當日全市場等權平均）")
     print("=" * 78)
@@ -144,6 +147,7 @@ def main():
             r120m = (float(np.median(r120_by_score[sc]))
                      if r120_by_score.get(sc) else float("nan"))
             rows.append((sc, len(series), mean, _tstat(series, args.every, h), win, r120m))
+            cells.append(ledger.cell("score_value", sc, h, rows[-1][3], len(series), args.every, mean))
         for sc, n, mean, t, win, r120m in rows:
             star = " ⬅" if sc in (88, 94) else ""
             print(f"{sc:>5} {n:>7} {'':>7} {mean:>+8.2f}% {t:>7.2f} {win:>7.1f}% "
@@ -164,6 +168,8 @@ def main():
         a94 = float(np.mean([s94[dt] for dt in both]))
         a88 = float(np.mean([s88[dt] for dt in both]))
         t = _tstat(d, args.every, h)
+        cells.append(ledger.cell("paired_94_88", "94-88", h, t, len(d), args.every, float(np.mean(d)),
+                                 kind="diff"))
         win = 100 * sum(1 for x in d if x > 0) / len(d)
         crit = t_crit(len(d), h, args.every)     # 校準門檻（重疊視窗下 1.96 太寬鬆）
         verdict = ("94 顯著較優" if t > crit else
@@ -189,8 +195,13 @@ def main():
         rx = np.argsort(np.argsort(xs))
         ry = np.argsort(np.argsort(ys))
         rho = float(np.corrcoef(rx, ry)[0, 1])
+        cells.append(ledger.cell("monotonicity", "spearman", h, None, len(pts), args.every, rho,
+                                 kind="spearman"))
         print(f"  持有 {h} 日：ρ = {rho:+.3f}（{len(pts)} 個分數值）"
               f"　{'✅ 單調性良好' if rho > 0.6 else '🟡 部分單調' if rho > 0.3 else '❌ 幾乎無單調性'}")
+
+    ledger.record_quietly("score_value_analysis.py", cells, config=ledger.config_of(args),
+                          argv=sys.argv[1:], snapshot=snap.describe())
 
 
 if __name__ == "__main__":

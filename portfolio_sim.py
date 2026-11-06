@@ -35,6 +35,7 @@ import sys
 
 import numpy as np
 
+from services import trial_ledger as ledger
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.strategies import STRATEGIES
 from services.scoring import BUY_BAR
@@ -275,6 +276,10 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n已存出 {out_path}")
+    ledger.record_quietly("portfolio_sim.py",
+                          ledger.cells_portfolio_sim(payload, exit_every=args.grid * EXIT_STEP),
+                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          snapshot=snap.describe(), outputs=[out_path])
 
 
 if __name__ == "__main__":

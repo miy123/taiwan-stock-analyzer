@@ -23,6 +23,7 @@ import sys
 
 sys.path.insert(0, ".")
 
+from services import trial_ledger as ledger
 from services.technical import (
     calculate_indicators, calculate_technical_score, calculate_horizon_scores,
     analyze_volume_price, calculate_risk_plan,
@@ -615,6 +616,7 @@ def main():
                   f"{r['t']:>6.2f}{sig}{r['sl_exc']:>8.2f}%  {r['desc']}")
 
     # ── 分大盤環境檢驗：多頭有效的模型，空頭是否失效？ ────────────────────────
+    regime_cells = []                   # 試驗紀錄簿：這次真的算出來的分盤勢平均（沒有 t）
     if regime_at and len(set(regime_at.values())) > 1:
         print("\n" + "=" * 104)
         print("■ 分大盤環境：超額報酬（持有1個月）—— 檢驗結論是否只在多頭成立")
@@ -634,6 +636,9 @@ def main():
                 sub = [(p - b) for p, b, _, _, rg, _ in data if rg == r]
                 cells[r] = (stat.mean(sub), len(sub)) if len(sub) >= 3 else None
                 overall.extend(sub)
+                if cells[r]:
+                    regime_cells.append(ledger.cell("regime", f"{m['name']}:{r}", 20, None, None,
+                                                    args.every, cells[r][0]))
             reg_rows.append({"name": m["name"], "cells": cells,
                              "mean": stat.mean(overall) if overall else 0,
                              "desc": m["desc"]})
@@ -793,6 +798,12 @@ def main():
     with open(_OUT, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n已存出 {_OUT}（run key: {run_key}）")
+    ledger.record_quietly("backtest_research.py",
+                          # by_regime_1m 是從舊檔沿用的，不是這一次算的 → 只記這次的 regime_cells
+                          ledger.cells_backtest_run(payload["runs"][run_key], every=args.every,
+                                                    regime=False) + regime_cells,
+                          config={**ledger.config_of(args), "run_key": run_key}, argv=sys.argv[1:],
+                          snapshot=snap.describe(), outputs=[_OUT])
 
 
 

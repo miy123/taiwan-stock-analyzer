@@ -21,9 +21,11 @@
 """
 
 import argparse
+import sys
 
 import numpy as np
 
+from services import trial_ledger as ledger
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.backtest_stats import t_stat, t_newey_west, t_crit
 from services.technical import (
@@ -165,6 +167,7 @@ def main():
                     res_bp[v][h].append(
                         float(np.mean([p["fwd"][h] for p in picks_bp])) - bench[h])
 
+    cells = []                          # 試驗紀錄簿：這支只印不存，印出來的檢定逐格記下
     for title, R in (("純長線分排序", res), ("長線分 + 量價未轉弱（bestproven）", res_bp)):
         print("\n" + "=" * 74)
         print(f"{title} —— 選前 {args.topn} 名的超額報酬")
@@ -176,6 +179,8 @@ def main():
                 if not xs:
                     continue
                 win = 100 * sum(1 for x in xs if x > 0) / len(xs)
+                cells.append(ledger.cell(f"variant:{title}", v, h, _t(xs, args.every, h), len(xs),
+                                         args.every, float(np.mean(xs))))
                 print(f"{v:<18} {h:>4}日 {len(xs):>5} {np.mean(xs):>+8.2f}% "
                       f"{_t(xs, args.every, h):>7.2f} {win:>7.1f}%")
         # 配對檢定：B/C 相對 A 是否顯著更好
@@ -186,6 +191,8 @@ def main():
                     continue
                 d = [y - x for x, y in zip(a, b)]
                 t = _t(d, args.every, h)
+                cells.append(ledger.cell(f"paired:{title}", f"{v} vs A", h, t, len(d), args.every,
+                                         float(np.mean(d)), kind="diff"))
                 crit = t_crit(len(d), h, args.every)   # 校準門檻，不是 1.96
                 if crit is None:
                     print(f"   {v} vs A，持有{h}日：期數不足，不下結論")
@@ -208,11 +215,15 @@ def main():
                 for tag, sl in (("前半", slice(0, mid)), ("後半", slice(mid, None))):
                     d = [y - x for x, y in zip(a[sl], b[sl])]
                     t = _t(d, args.every, h)
+                    cells.append(ledger.cell(f"walk_forward:{title}", f"{v} vs A:{tag}", h, t, len(d),
+                                             args.every, float(np.mean(d)) if d else None, kind="diff"))
                     crit = t_crit(len(d), h, args.every)
                     mark = ("（期數不足）" if crit is None else
                             "✅" if t > crit else "❌" if t < -crit else "—")
                     out.append(f"{tag} {np.mean(d):+.2f}% (t={t:+.2f}){mark}")
                 print(f"    {v} 持有{h}日： " + "　｜　".join(out))
+    ledger.record_quietly("validate_runup_penalty.py", cells, config=ledger.config_of(args),
+                          argv=sys.argv[1:], snapshot=snap.describe())
 
 
 if __name__ == "__main__":

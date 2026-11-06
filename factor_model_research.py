@@ -23,12 +23,14 @@ Point-in-time 紀律（避免前視偏誤）：
 """
 
 import argparse
+import sys
 import json
 from collections import defaultdict
 
 import numpy as np
 import pandas as pd
 
+from services import trial_ledger as ledger
 from services.price_snapshot import (
     open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
     INPUT_MIN_COVERAGE,
@@ -410,6 +412,7 @@ def main():
     FOLDS = 4
     n = len(dates_used)
     step = n // FOLDS
+    extra_cells = []                    # 試驗紀錄簿：只印在畫面上的檢定（走查合計、近期 1/3）
     for h in FWD:
         print(f"\n── +{h}日 ─────────────────────────────────────────────")
         picked, tests = [], []
@@ -429,6 +432,8 @@ def main():
                   f"測試{len(te)}期實際 {np.mean(te):+.2f}%"
                   f"（該段真正最佳「{truth[1]}」{truth[0]:+.2f}%）")
         if tests:
+            extra_cells.append(ledger.cell("walk_forward", "train_pick", h, _tnw(tests, args.every, h),
+                                           len(tests), args.every, float(np.mean(tests))))
             print(f"  ▶ 走查合計：{np.mean(tests):+.2f}%  "
                   f"t={_tnw(tests, args.every, h):+.2f}  "
                   f"勝率 {100*sum(1 for x in tests if x>0)/len(tests):.0f}%"
@@ -456,6 +461,8 @@ def main():
         for h in FWD:
             xs = res[m][h][cut:]
             line += f"{np.mean(xs):>+9.2f}%{_tnw(xs, args.every, h):>7.2f}"
+            extra_cells.append(ledger.cell("recent_third", m, h, _tnw(xs, args.every, h), len(xs),
+                                           args.every, float(np.mean(xs))))
         print(line)
         recent.append((float(np.mean(res[m][60][cut:])),
                        _tnw(res[m][60][cut:], args.every, 60), m))
@@ -520,6 +527,10 @@ def main():
     with open("factor_model_results.json", "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
     print("\n已存出 factor_model_results.json")
+    ledger.record_quietly("factor_model_research.py",
+                          ledger.cells_factor_models(out, every=args.every) + extra_cells,
+                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          snapshot=snap.describe(), outputs=["factor_model_results.json"])
 
 
 if __name__ == "__main__":

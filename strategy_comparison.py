@@ -35,10 +35,12 @@ Point-in-time：本益比用月度 EPS 快照 × 當日股價，**同業中位�
 
 import argparse
 import json
+import sys
 from collections import defaultdict
 
 import numpy as np
 
+from services import trial_ledger as ledger
 from services.price_snapshot import (
     open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
 )
@@ -342,6 +344,7 @@ def main():
     print("走查：前半段 vs 後半段（名次會不會翻盤）")
     print("=" * 100)
     mid = len(dates_used) // 2
+    wf_cells = []
     for h in FWD:
         print(f"\n  +{h}日")
         for kk in keys:
@@ -352,6 +355,10 @@ def main():
             m = len(xs) // 2
             a, b = xs[:m], xs[m:]
             _lag = h / args.every - 1
+            # 試驗紀錄簿：輸出只存兩段的平均，印出來的 t 另外記
+            wf_cells += [ledger.cell("walk_forward", f"{kk}:{half}", h, _t_nw(seg, _lag), len(seg),
+                                     args.every, float(np.mean(seg)))
+                         for half, seg in (("first_half", a), ("second_half", b))]
             print(f"    {label_of[kk]:<22} 前半 {np.mean(a):+6.2f}%"
                   f"（t={_t_nw(a, _lag):+5.2f}）　後半 {np.mean(b):+6.2f}%"
                   f"（t={_t_nw(b, _lag):+5.2f}）")
@@ -433,6 +440,11 @@ def main():
     with open("strategy_comparison.json", "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print("\n已存出 strategy_comparison.json")
+    # 試驗紀錄簿：這次看過的每一格都記下來（多重檢定的分母，見 services/trial_ledger）
+    ledger.record_quietly("strategy_comparison.py",
+                          ledger.cells_strategy_comparison(payload, walk_forward=False) + wf_cells,
+                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          snapshot=snap.describe(), outputs=["strategy_comparison.json"])
 
 
 if __name__ == "__main__":

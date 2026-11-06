@@ -13,10 +13,12 @@
 
 import argparse
 import json
+import sys
 from collections import defaultdict
 
 import numpy as np
 
+from services import trial_ledger as ledger
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.technical import calculate_indicators
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS
@@ -191,6 +193,9 @@ def main():
     with open("trend_score_thresholds.json", "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
     print("\n已存出 trend_score_thresholds.json")
+    ledger.record_quietly("trend_score_buckets.py", ledger.cells_trend_buckets(out),
+                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          snapshot=snap.describe(), outputs=["trend_score_thresholds.json"])
 
 
 if __name__ == "__main__":

@@ -27,6 +27,12 @@
    「買進線 58」這類寫法會在換量表後靜靜地說錯話——趨勢結構分的買進線是 50，
    但畫面上曾經同時存在 58／68／48 三條舊量表的線。門檻一律插值。
 
+4. **CLAUDE.md 不得指到已經不存在的函式／常數**（見下方檢查 4 的說明）
+
+5. **試驗紀錄簿只能往後加**：雜湊鏈完整，而且 git 歷史上每一版已提交的紀錄簿
+   都是下一版（以及工作目錄這份）的開頭（見 services/trial_ledger）。
+   改寫或刪掉任何一筆試驗，多重檢定的分母就不可信了。
+
 用法：
     python3 check_consistency.py            # 兩項都跑
     python3 check_consistency.py --numbers  # 只掃靜態檢查（快，不用渲染頁面）
@@ -413,6 +419,19 @@ def check_pages(stock_id):
     return ok
 
 
+# ── 檢查 5：試驗紀錄簿只能往後加 ────────────────────────────────────────────
+def check_ledger():
+    """
+    回傳問題清單：雜湊鏈斷了（不小心的改動、寫到一半的行），或 git 歷史上任何一版已提交的紀錄簿
+    不是下一版／工作目錄這份的開頭（有心的改寫：連雜湊鏈都重算過的也抓得到）。
+    沒有 git 時只查雜湊鏈。還沒提交的紀錄沒有第二層保護 —— 紀錄簿要跟著實證檔一起提交。
+    """
+    sys.path.insert(0, str(ROOT))
+    from services import trial_ledger as tl
+    _ok, problems = tl.verify(ROOT / tl.LEDGER_NAME)
+    return problems + tl.history_problems(ROOT)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--numbers", action="store_true", help="只掃寫死數字")
@@ -463,6 +482,18 @@ def main():
               f"不要在字串裡寫數字。")
     else:
         print("  ✅ 沒有寫死的門檻數字")
+
+    print("\n" + "=" * 78)
+    print("檢查 5：試驗紀錄簿是否只往後加（雜湊鏈、已提交的部分沒被改）")
+    print("=" * 78)
+    lhits = check_ledger()
+    if lhits:
+        failed = True
+        for msg in lhits:
+            print(f"  ❌ {msg}")
+        print("\n  紀錄簿只能往後加。寫錯的試驗不要刪，再跑一次讓新的那筆蓋過去（摘要取最新的一次）。")
+    else:
+        print("  ✅ 紀錄簿完整")
 
     if not args.numbers:
         print("\n" + "=" * 78)

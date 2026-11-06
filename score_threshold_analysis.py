@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, ".")
 
+from services import trial_ledger as ledger
 from services.technical import (
     calculate_indicators, calculate_technical_score, calculate_horizon_scores,
     analyze_volume_price,
@@ -208,12 +209,16 @@ def main():
               f"{mr - ROUND_TRIP_COST:>11.2f}%{ex:>11.2f}%")
 
     import json
+    payload = {"data_snapshot": snap.describe(),
+               "buckets": [f"{lo}-{hi}" for lo, hi in BUCKETS],
+               "periods": len(rebal), "scores": summary}
     with open("score_thresholds.json", "w", encoding="utf-8") as f:
-        json.dump({"data_snapshot": snap.describe(),
-                   "buckets": [f"{lo}-{hi}" for lo, hi in BUCKETS],
-                   "periods": len(rebal), "scores": summary}, f,
-                  ensure_ascii=False, indent=2)
+        json.dump(payload, f, ensure_ascii=False, indent=2)
     print("\n已存出 score_thresholds.json")
+    ledger.record_quietly("score_threshold_analysis.py",
+                          ledger.cells_score_thresholds(payload, every=args.every),
+                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          snapshot=snap.describe(), outputs=["score_thresholds.json"])
 
 
 if __name__ == "__main__":
