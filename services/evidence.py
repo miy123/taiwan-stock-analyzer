@@ -390,7 +390,9 @@ def method_meta() -> dict:
             "every": d.get("every"),
             "universe": d.get("universe") or {},
             "caveats": d.get("caveats") or {},
-            "topn": d.get("topn")}
+            "topn": d.get("topn"),
+            # 官方快照、而且實際載入了已下市的公司，才沒有生存者偏誤（Yahoo 快照只有仍掛牌的公司）
+            "survivorship_free": bool(d.get("survivorship_free"))}
 
 
 def nonoverlap_stats(key: str, hold_days: int = 60) -> dict:

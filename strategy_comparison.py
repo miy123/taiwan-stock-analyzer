@@ -19,18 +19,22 @@ potential / is_limit_up / max_streak），交給 select() 挑前 10 名，
 再用 +20／+40／+60 交易日的實際報酬驗收。所有策略共用同一批日期、
 同一個等權基準 → 直接可比。
 
-Point-in-time：本益比用月度 EPS 快照 × 當日股價，**同業中位數也用同一天的那批
+Point-in-time：本益比在官方快照用證交所每日本益比（與 App 讀的官方本益比是同一個數字），
+Yahoo 快照用月度 EPS 快照 × 當日股價；**同業中位數也用同一天的那批
 本益比現算**（`sector.pe_medians`，與 App 同一個實作），不是拿今天的中位數回套；
 漲停由當日價量判定
 （呼叫 `limit_up.streaks_from_closes`，與 App 同一份定義與同一組常數）；
 族群動能由當日往前 60 日報酬算。
 
-⚠️ 但預設的舊設定（`--universe legacy --forward legacy`）還有兩處用到未來資訊：
-股票池用還原收盤排成交金額（之後才發的股利會把過去的值調低），
-以及「未來 60 列不存在的股票不放進當天排名」。`--universe pit --forward market` 拿掉這兩處；
-預設的收盤成交（訊號日收盤其實買不到，加 `--execution next_open`）、
-以及快照建立當天的上市清單與產業分類（生存者偏誤，見輸出的 caveats）仍在。
-（見 services/backtest_engine）
+第 5 步起的預設：最新的證交所官方快照（含期間內已下市的公司）、全部歷史、每個交易日都是進場點
+（等於把所有換股相位一起算）、股票池 pit（未還原成交金額、排除停牌與已下市）、次日開盤成交、
+大盤日曆持有期（持有期間下市就用最後收盤出場）。另外對 0050 算超額與 beta／alpha。
+
+重現第 5 步以前的結果（舊設定、Yahoo 快照、近 5 年、每 5 日）：
+    python3 strategy_comparison.py --snapshot 20261022-1737 --years 5 --every 5 \
+        --universe legacy --execution close --forward legacy
+舊設定有兩處用到未來資訊（股票池用還原收盤排成交金額；「未來 60 列不存在的股票不放進當天排名」），
+訊號日收盤其實買不到，而且 Yahoo 快照只有仍掛牌的公司（生存者偏誤）。（見 services/backtest_engine）
 """
 
 import argparse
@@ -44,18 +48,22 @@ from services import trial_ledger as ledger
 from services.price_snapshot import (
     open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
 )
-from services.backtest_engine import ResearchData, LEGACY, EXECUTIONS, UNIVERSES, min_len_for
+from services.backtest_engine import (
+    ResearchData, min_len_for, add_research_args, check_research_args, engine_note, official_guard, survivorship_note,
+    survivorship_free,
+)
 from services.scoring import BUY_BAR
 from services.strategies import STRATEGIES, select, PE_DISCOUNT_PCT
 from services.backtest_stats import (
     t_stat, t_newey_west, nonoverlap, significance, paired_test, holm,
-    excess_persistence,
+    excess_persistence, regress_nonoverlap,
 )
 from itertools import combinations
 
 MIN_HISTORY = 260
 FWD = [20, 40, 60]
 ROUND_TRIP_COST = 0.585
+RF_ANNUAL = 0.016          # 無風險利率（年），beta／alpha 迴歸先扣掉；與 backtest_engine.perf_summary 相同
 TOPN_DEFAULT = 10
 
 
@@ -70,7 +78,8 @@ def main():
     # --stocks 每個換股日實際可投資幾檔，改由**當日**流動性排序決定（見下方）。
     ap.add_argument("--pool", type=int, default=0)
     ap.add_argument("--stocks", type=int, default=400)
-    ap.add_argument("--every", type=int, default=5)
+    ap.add_argument("--every", type=int, default=1,
+                    help="每幾個交易日一個進場點（預設 1：每天都進場，等於把所有相位一起算）")
     # 預設 5 年（約 179 期）而不是 3 年（139 期）。
     # ⚠️ 理由：修正重疊視窗（Newey-West）之後標準誤變大，3 年的樣本讓每個
     #    正向策略的 t 都掉到 1.6 以下，分不出誰有效。同一批資料拉到 5 年後
@@ -78,50 +87,58 @@ def main():
     #    ⚠️ 2026-10 更正：5 年不是資料來源的上限，是 period="5y" 自己設的；
     #    yfinance 的台股日線大多回溯到 2000 年，價格快照也存了完整歷史。
     #    下載窗 5 年扣掉 260 列暖身與 60 日前瞻，實際換股期間只有約 3.7 年。
-    ap.add_argument("--years", type=float, default=5.0)
+    ap.add_argument("--years", type=float, default=None,
+                    help="只看最近幾年（預設：快照裡的全部歷史；第 5 步以前是 5.0）")
     ap.add_argument("--topn", type=int, default=TOPN_DEFAULT)
     ap.add_argument("--min-turnover", type=float, default=1e7)
-    # 第 3 步加的選項（services/backtest_engine）。預設是**舊設定**，逐位元重現既有結果；
-    # 第 5 步重算證據檔時才換成新設定，換的時候一次只換一個，才量得出各自的影響。
-    ap.add_argument("--universe", choices=UNIVERSES, default=LEGACY["universe"],
-                    help="股票池：legacy＝還原收盤 × 20 日均量排名（舊；過去的值會被之後的股利調低），"
-                         "pit＝未還原收盤（不看未來）")
-    ap.add_argument("--execution", choices=EXECUTIONS, default=LEGACY["execution"],
-                    help="成交時點：close＝訊號日收盤（舊）、next_open＝次日開盤、next_close＝次日收盤")
-    ap.add_argument("--forward", choices=("legacy", "market"), default="legacy",
-                    help="持有期報酬：legacy＝該股自己的第 h 列，而且未來 h 列不存在的股票"
-                         "不放進當天的排名（用到未來資訊）；market＝大盤日曆第 h 天、不看未來"
-                         "（收盤成交時停牌沿用最後價；次日成交時順延到之後第一個有成交的交易日）")
-    ap.add_argument("--phase", type=int, default=0,
-                    help="換股起始日相位（0 ~ every−1）。只跑一個相位等於只抽一條路徑")
+    # 引擎選項（services/backtest_engine.add_research_args）：第 5 步起預設是新設定
+    add_research_args(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
-    if args.forward == "legacy" and args.execution != "close":
-        ap.error("--forward legacy 只支援 --execution close（舊做法）；其他成交時點請用 --forward market")
-    if not 0 <= args.phase < args.every:
-        ap.error(f"--phase 要在 0 ~ {args.every - 1}（--every {args.every}）")
+    check_research_args(ap, args)
 
-    print(f"設定: 前{args.stocks}檔 / 每{args.every}日換股 / 近{args.years}年 / "
+    span = (f"{args.start} 起" if args.start else "全部歷史" if args.years is None else f"近{args.years}年")
+    print(f"設定: 前{args.stocks}檔 / 每{args.every}日換股 / {span} / "
           f"選前{args.topn}名\n")
 
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    bad = official_guard(snap, forward=args.forward)
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
     # 資料、換股日、股票池、每日訊號與持有期報酬一律走共用引擎（services/backtest_engine），
     # 不再在這裡自己寫一份迴圈 —— 同一套程式也給 portfolio_sim 用。
-    data = ResearchData.load(snap, period="5y", pool=args.pool,
+    period = "max" if (args.start or args.years is None) else "5y"
+    data = ResearchData.load(snap, period=period, pool=args.pool,
                              min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
     codes = snap.pool(args.pool)
     print(f"可用 {len(data.enriched)} 檔")
 
     import pandas as pd
 
-    val_dates = data.val_dates           # 價格快照裡凍結的估值快照日期
-    print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {len(data.eps_timeline)} 檔\n")
+    # 本益比：官方快照用證交所每日本益比；Yahoo 快照用估值快照反推的 EPS 時間軸（2022-09 以前沒有）
+    val_dates = data.val_dates if data.pe_source == "eps_timeline" else []
+    if data.pe_source == "twse_daily":
+        print("本益比：證交所每日本益比（官方快照）\n")
+    else:
+        print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {len(data.eps_timeline)} 檔\n")
 
     common = data.common
-    rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase)
+    rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
+    if not rebal:
+        sys.exit("沒有任何換股日（資料太短，或 --start 太晚）")
+    # 0050：另一個基準（同池等權之外，投資人實際能買的大盤）。同一套成交規則算它的持有期報酬
+    etf = ResearchData({"0050": snap.index("0050", period="max")})
+
+    def etf_fwd(di):
+        p0 = etf.exec_price("0050", common[di], args.execution)
+        out_ = {}
+        for h in FWD:
+            p1 = etf.exec_price("0050", common[di + h], args.execution) if di + h < len(common) else None
+            out_[h] = (p1 / p0 - 1) * 100 if (p0 and p1) else None
+        return out_
     end_i = len(common) - max(FWD) - 1
     print(f"換股日 {len(rebal)} 個（{common[rebal[0]].date()} ~ {common[end_i].date()}）"
           f"　股票池 {args.universe}／成交 {args.execution}／持有期 {args.forward}／相位 {args.phase}\n")
@@ -143,6 +160,10 @@ def main():
     cross_n = defaultdict(list)
     picked_n = defaultdict(list)
     dates_used = []
+    # beta／alpha 與對 0050 的超額要用「原始報酬」：選中的平均、同池等權、0050，按日期存
+    rawd = {k: {h: {} for h in FWD} for k in keys}
+    benchd = {h: {} for h in FWD}
+    etfd = {h: {} for h in FWD}
 
     for k, di in enumerate(rebal):
         date = common[di]
@@ -175,6 +196,10 @@ def main():
 
         dates_used.append(date)
         bench = {h: float(np.mean([r["_fwd"][h] for r in rows])) for h in FWD}
+        ef = etf_fwd(di)
+        for h in FWD:
+            benchd[h][date] = bench[h]
+            etfd[h][date] = ef[h]
         ctx = {"buy_bar": 58, "horizon_key": None, "trend_bar": BUY_BAR}
 
         # 估值門檻是使用者可以疊在**任一策略**上的加掛條件，所以每個策略都要量
@@ -208,6 +233,7 @@ def main():
                 r = float(np.mean([x["_fwd"][h] for x in sel]))
                 res[sdef["key"]][h].append(r - bench[h])
                 resd[sdef["key"]][h][date] = r - bench[h]
+                rawd[sdef["key"]][h][date] = r
 
         for a, b in pairs:
             ida = {x["stock_id"] for x in topsets.get(a, [])}
@@ -231,6 +257,36 @@ def main():
     print(f"{'策略':<22}{'有標的期數':>9}{'平均檔數':>8}"
           + "".join(f"{'+' + str(h) + '日':>10}{'tNW':>7}{'t舊':>7}{'贏率':>6}"
                     for h in FWD))
+    def _vs_0050_and_beta(kk, h):
+        """
+        對 0050 的超額（逐期差、Newey-West＋校準門檻），以及 beta／alpha：
+        選中的報酬對「同池等權」與「0050」迴歸（重疊序列每 h/every 期取一個、所有起始位移都做）。
+        「超額」裡有多少只是 beta>1 的槓桿，看 alpha 才知道。
+        """
+        ds = [d for d in sorted(rawd[kk][h]) if etfd[h].get(d) is not None]
+        if len(ds) < 20:
+            return {}
+        r = np.array([rawd[kk][h][d] for d in ds])
+        b = np.array([benchd[h][d] for d in ds])
+        e = np.array([etfd[h][d] for d in ds])
+        diff = list(r - e)
+        t_e = _t_nw(diff, h / args.every - 1)
+        sg = significance(t_e, len(diff), h, args.every)
+        rf_h = ((1 + RF_ANNUAL) ** (h / 252) - 1) * 100
+        stride = h / args.every
+
+        def ab(x):
+            g = regress_nonoverlap(r, x, stride, lag=0, rf=rf_h)
+            if g is None:
+                return None
+            g = {k_: (round(v_, 4) if isinstance(v_, float) else v_) for k_, v_ in g.items()}
+            g["alpha_annual"] = round(g["alpha"] * 252 / h, 2)      # 每期 % → 年化 %（單利）
+            return g
+        return {"vs_0050": {"excess": round(float(np.mean(diff)), 2), "t": round(t_e, 2),
+                            "t_crit": sg["t_crit"], "p_value": sg["p_value"],
+                            "significant": sg["significant"], "periods": len(diff)},
+                "beta_alpha": {"vs_universe": ab(b), "vs_0050": ab(e)}}
+
     out = {}
     for kk in keys:
         line = f"{label_of[kk]:<22}{len(res[kk][20]):>9}{np.mean(picked_n[kk]):>8.1f}"
@@ -259,8 +315,31 @@ def main():
                             "beat_rate": round(win, 1),
                             "periods": len(xs),
                             "net_excess": round(float(np.mean(xs)) - ROUND_TRIP_COST, 2)}
+            rec[f"h{h}"].update(_vs_0050_and_beta(kk, h))
         print(line)
         out[kk] = rec
+
+    # ── 對 0050 的超額、beta／alpha ─────────────────────────────────────────
+    print()
+    print("=" * 100)
+    print("對 0050 的超額（* ＝校準門檻下顯著），以及 beta／alpha"
+          "（選中的報酬對同池等權、對 0050 迴歸；不重疊子樣本的中位數，α 已扣無風險利率、年化）")
+    print("=" * 100)
+    nan = float("nan")
+    for kk in keys:
+        for h in FWD:
+            r_ = out[kk].get(f"h{h}") or {}
+            v_ = r_.get("vs_0050")
+            if not v_:
+                continue
+            u_ = (r_.get("beta_alpha") or {}).get("vs_universe") or {}
+            e_ = (r_.get("beta_alpha") or {}).get("vs_0050") or {}
+            print(f"  {label_of[kk]:<22} +{h}日  對0050 {v_['excess']:+6.2f}% t={v_['t']:+5.2f}"
+                  f"{'*' if v_['significant'] else ' '}"
+                  f"   等權 β={u_.get('beta', nan):.2f} α={u_.get('alpha_annual', nan):+5.1f}%"
+                  f"（t 中位 {u_.get('alpha_t', nan):+.2f}）"
+                  f"   0050 β={e_.get('beta', nan):.2f} α={e_.get('alpha_annual', nan):+5.1f}%"
+                  f"（t 中位 {e_.get('alpha_t', nan):+.2f}）")
 
     # ── 配對檢定：每個策略 vs 趨勢結構分，用同一批日期的逐期差 ──────────────
     # 比強弱不能看兩個 t 值誰大：兩個策略選到的股票高度重疊時，差的標準誤遠小於
@@ -404,8 +483,18 @@ def main():
         "engine": {"universe": args.universe, "execution": args.execution,
                    "forward": args.forward, "phase": args.phase},
         "frozen_inputs_missing": frozen_inputs_note(),
+        "pe_source": data.pe_source,
+        "survivorship_free": survivorship_free(snap, data.enriched),
         "eps_timeline_last": val_dates[-1] if val_dates else None,
         "generated_periods": len(dates_used),
+        "start": args.start,
+        "rf_annual": RF_ANNUAL,
+        # 兩個基準的平均持有期報酬（%）：同池等權（超額報酬的基準）與 0050（投資人實際能買的大盤）
+        "benchmarks": {"universe": {f"h{h}": round(float(np.mean(list(benchd[h].values()))), 2)
+                                    for h in FWD if benchd[h]},
+                       "0050": {f"h{h}": round(float(np.mean([v for v in etfd[h].values()
+                                                               if v is not None])), 2)
+                                for h in FWD if any(v is not None for v in etfd[h].values())}},
         "date_range": [str(dates_used[0].date()), str(dates_used[-1].date())],
         "topn": args.topn,
         "method": ("同一次回測、同一批換股日、同一個當日等權基準；"
@@ -418,11 +507,13 @@ def main():
             "min_turnover": args.min_turnover,
         },
         # ⚠️ 畫面上要講的限制。t 已用 Newey-West 修正重疊視窗；
-        #    生存者偏誤修不掉（拿不到台股已下市公司的歷史），只能標明。
+        #    生存者偏誤：Yahoo 快照修不掉（只有仍掛牌的公司），只能標明；官方快照含已下市公司。
         "caveats": {
             "t_stat": ("t 值為 Newey-West（Bartlett kernel，lag = 持有天數/換股間隔 − 1）。它在重疊視窗下仍會偏大，所以顯著與否用模擬校準的門檻（t_crit、p_value），不是 1.96；significant 就是這個判定。同時比好幾個策略時沒有校正多重檢定；`t_raw` 是未修正的舊算法，僅供對照"),
-            "survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
-                             "區間內已下市者完全不在樣本中——所有策略的數字都因此偏樂觀"),
+            "survivorship": survivorship_note(
+                snap, f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
+                      "區間內已下市者完全不在樣本中——所有策略的數字都因此偏樂觀",
+                loaded=data.enriched),
         },
         "strategies": out,
         "cross_screen": {"top_n_per_strategy": CROSS_N, "pairs": cross_out},

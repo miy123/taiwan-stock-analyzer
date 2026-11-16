@@ -382,6 +382,43 @@ def ols_hac(y, X, lag):
             "r2": (1.0 - float(u @ u) / ss) if ss > 0 else None, "n": int(n)}
 
 
+def regress_nonoverlap(y, x, stride, lag=0, rf=0.0):
+    """
+    y = α + β·x，給**持有期重疊**的逐期序列用（例如每天進場、各持有 60 天的報酬）：
+    每 stride 期取一個（彼此不重疊）再做 `ols_hac`，所有起始位移都做一次，
+    回傳 α、β、α 的 t 各自的中位數與範圍，以及子樣本數與每組期數。
+    直接把重疊序列丟進 `ols_hac`，t 會嚴重偏大（見那裡的說明）。
+    rf：每一期的無風險報酬（與 y、x 同單位），兩邊先減掉再迴歸。
+    ⚠️ α 的 t 沒有校準（不重疊、期數也不多，常態近似大致可用），不要拿它單獨下結論。
+    """
+    y = np.asarray(y, dtype=float) - rf
+    x = np.asarray(x, dtype=float) - rf
+    stride = max(int(round(float(stride))), 1)
+    if len(y) != len(x):
+        raise ValueError("y 與 x 的期數不同")
+    alphas, betas, ts, ns = [], [], [], []
+    for off in range(stride):
+        r = ols_hac(y[off::stride], x[off::stride], lag)
+        if r.get("alpha") is None or r["beta"][0] is None:
+            continue
+        alphas.append(r["alpha"])
+        betas.append(r["beta"][0])
+        ts.append(r["t"][0])
+        ns.append(r["n"])
+    if not alphas:
+        return None
+
+    def rng(v):
+        return float(np.median(v)), float(min(v)), float(max(v))
+    a, a_lo, a_hi = rng(alphas)
+    b, b_lo, b_hi = rng(betas)
+    t, t_lo, t_hi = rng(ts)
+    return {"subsamples": len(alphas), "n": int(np.median(ns)),
+            "alpha": a, "alpha_min": a_lo, "alpha_max": a_hi,
+            "beta": b, "beta_min": b_lo, "beta_max": b_hi,
+            "alpha_t": t, "alpha_t_min": t_lo, "alpha_t_max": t_hi}
+
+
 def pit_universe(enriched, date, min_history, min_turnover, top_n, price=None, skip_halted=False,
                  gap_days=None):
     """

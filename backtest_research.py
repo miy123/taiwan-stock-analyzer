@@ -25,8 +25,7 @@ sys.path.insert(0, ".")
 
 from services import trial_ledger as ledger
 from services.technical import (
-    calculate_indicators, calculate_technical_score, calculate_horizon_scores,
-    analyze_volume_price, calculate_risk_plan,
+    calculate_technical_score, calculate_horizon_scores, analyze_volume_price, calculate_risk_plan,
 )
 from services.potential import calculate_potential_score
 from services.price_snapshot import (
@@ -35,6 +34,9 @@ from services.price_snapshot import (
 )
 from services.backtest_stats import (
     t_newey_west, t_stat, nonoverlap, significance, excess_persistence,
+)
+from services.backtest_engine import (
+    ResearchData, min_len_for, add_research_args, check_research_args, engine_note, official_guard, survivorship_note,
 )
 
 # App 讀的實證檔。先前這支腳本只印不存，於是這個檔案沒有任何程式能重現。
@@ -296,8 +298,12 @@ def main():
     ap.add_argument("--valuation", action="store_true",
                     help="使用歷史估值(本益比/殖利率/PB)，讀價格快照裡凍結的資料。"
                          "快照通常只有每月一份，命中不足九成時估值類模型不輸出")
+    # 共用引擎的選項（services/backtest_engine.add_research_args）：第 5 步起預設是新設定。重現舊結果加
+    # --snapshot 20261022-1737 --universe legacy --execution close --forward legacy（官方快照不准配舊的持有期報酬）
+    add_research_args(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
+    check_research_args(ap, args)
 
     print(f"設定: 前{args.stocks}檔流動股 / 每{args.every}交易日換股 / "
           f"近{args.years}年 / 每次選前{args.topn}名\n")
@@ -310,42 +316,35 @@ def main():
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    bad = official_guard(snap, forward=args.forward)
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
     codes = snap.pool(args.pool)
-    frames = snap.history(codes, period="5y")
+    period = "max" if args.start else "5y"
+    frames = snap.history(codes, period=period)
     print(f"   取得 {len(frames)} 檔歷史資料")
 
     print("② 預先計算指標（一次算完，之後切片即為當日狀態）…")
-    enriched = {}
-    for c, d in frames.items():
-        try:
-            if len(d) >= MIN_HISTORY + max(FWD):
-                enriched[c] = calculate_indicators(d)
-        except Exception:
-            pass
+    data = ResearchData.from_frames(frames, snap=snap, period=period,
+                                    min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
+    enriched, common = data.enriched, data.common
     print(f"   {len(enriched)} 檔可用")
     if not enriched:
         print("無足夠資料，結束。")
         return
 
-    # 共同交易日軸
-    common = None
-    for d in enriched.values():
-        idx = d.index
-        common = idx if common is None else common.union(idx)
-    common = common.sort_values()
-    total_days = len(common)
-    span = int(args.years * 252)
-    start_i = max(MIN_HISTORY, total_days - span)
-    end_i = total_days - max(FWD) - 1
-    rebal = list(range(start_i, end_i, args.every))
-    print(f"③ 換股日 {len(rebal)} 個（{common[start_i].date()} ~ {common[end_i].date()}）")
+    rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
+    if not rebal:
+        sys.exit("沒有任何換股日（資料太短，或 --start 太晚）")
+    print(f"③ 換股日 {len(rebal)} 個（{common[rebal[0]].date()} ~ "
+          f"{common[len(common) - max(FWD) - 1].date()}）")
 
     # 大盤環境序列：用來檢驗「多頭時有效的模型，空頭是否失效」
     print("④ 判讀各換股日的大盤環境（加權指數）…")
     regime_at = {}
     try:
-        tw = snap.index("^TWII", period="5y")
+        tw = snap.index("^TWII", period=period)
         twc = tw["Close"]
         if hasattr(twc, "columns"):
             twc = twc.iloc[:, 0]
@@ -384,6 +383,7 @@ def main():
 
     for n, i in enumerate(rebal, 1):
         date = common[i]
+        industry = data.industry_map(date)      # 2007-07-02 拆分類以前用當年的總類
         # 該日的估值與融資快照（讀價格快照裡凍結的副本，不連網）
         dstr = date.strftime("%Y%m%d")
         val_map = get_hist_valuation(dstr) if args.valuation else {}
@@ -397,39 +397,46 @@ def main():
         #        「有沒有前視」與「投資範圍多寬」兩個變因，結果歸因不了。
         #        實際撞到過：只改 (a) 時「長線」模型從 +8.49% 翻成 −2.01%，
         #        分不清是修掉偏誤還是換了池子。
-        _liq = []
-        for code, d in enriched.items():
-            sl = d.loc[:date]
-            if len(sl) < MIN_HISTORY:
-                continue
-            dv = float((sl["Close"] * sl["Volume"]).tail(20).mean())
-            if dv >= 2e7:
-                _liq.append((dv, code))
-        _liq.sort(reverse=True)
-        allowed = {c for _, c in _liq[:args.stocks]} if args.stocks > 0 else \
-            {c for _, c in _liq}
+        if args.universe == "pit":
+            # 共用引擎的股票池：當日未還原成交金額（20 日均量）前 --stocks 檔、排除停牌與過期資料
+            allowed = {code: pos for _to, code, pos in
+                       data.universe(date, args.stocks if args.stocks > 0 else 10 ** 9, 2e7, mode="pit")}
+        else:
+            _liq = []
+            for code, d in enriched.items():
+                # 已經下市的不算（官方快照才有下市日）：否則它最後 20 根一直留著，每天都以 0% 報酬佔一個名額
+                if data.gone_on(code, date):
+                    continue
+                sl = d.loc[:date]
+                if len(sl) < MIN_HISTORY:
+                    continue
+                dv = float((sl["Close"] * sl["Volume"]).tail(20).mean())
+                if dv >= 2e7:
+                    _liq.append((dv, code))
+            _liq.sort(reverse=True)
+            allowed = {c: None for _, c in (_liq[:args.stocks] if args.stocks > 0 else _liq)}
 
         day_sigs = []
         for code, d in enriched.items():
             if code not in allowed:
                 continue
             try:
-                sl = d.loc[:date]
-                if len(sl) < MIN_HISTORY:
-                    continue
+                pos_full = allowed[code]
+                if pos_full is None:
+                    sl = d.loc[:date]
+                    if len(sl) < MIN_HISTORY:
+                        continue
+                    pos_full = d.index.get_indexer([date], method="ffill")[0]
+                else:
+                    sl = d.iloc[:pos_full + 1]
                 base = float(sl["Close"].iloc[-1])
                 if base <= 0:
                     continue
-                # 未來報酬
-                pos_full = d.index.get_indexer([date], method="ffill")[0]
-                fwd = {}
-                ok = True
-                for h in FWD:
-                    if pos_full + h < len(d):
-                        fwd[h] = (float(d["Close"].iloc[pos_full + h]) / base - 1) * 100
-                    else:
-                        ok = False
-                if not ok:
+                # 未來報酬。舊做法（--forward legacy）：該股自己的第 h 列，未來不足 h 列就剔除
+                fwd = data.forward_returns({"stock_id": code, "_pos": pos_full, "_close": base}, i, FWD,
+                                           execution=args.execution,
+                                           calendar="own" if args.forward == "legacy" else "market")
+                if fwd is None:
                     continue
                 s = build_signals(sl)
                 s["fwd"] = fwd
@@ -442,17 +449,41 @@ def main():
 
                 # 停損模擬：持有期間任一日最低價跌破停損價 → 以停損價出場
                 # （假設能在停損價成交；實際可能跳空跌破，故略為樂觀）
+                # --forward market：持有窗跟著實際成交走（與 fwd 同一個進出場），報酬相對實際成交價：
+                #   next_open  進場那天開盤之後 ~ 出場那天開盤之前；開盤就在停損價之下 → 當場出場（0%）
+                #   next_close 進場收盤之後 ~ 出場那天收盤；收盤就在停損價之下 → 同上
+                #   close      訊號日之後 ~ 第 h 天
                 stop = s.get("stop")
                 fwd_sl = {}
+                if args.forward == "legacy":
+                    entry, edate = base, None
+                else:
+                    entry, edate = data.exec_fill(code, date, args.execution)
                 for h in FWD:
-                    if stop and stop > 0:
-                        lows = d["Low"].iloc[pos_full + 1: pos_full + h + 1]
-                        if len(lows) and float(lows.min()) <= stop:
-                            fwd_sl[h] = (stop / base - 1) * 100
-                        else:
-                            fwd_sl[h] = fwd[h]
-                    else:
+                    if not (stop and stop > 0 and entry):
                         fwd_sl[h] = fwd[h]
+                        continue
+                    if args.forward == "legacy":
+                        lows = d["Low"].iloc[pos_full + 1: pos_full + h + 1]
+                        hit = len(lows) and float(lows.min()) <= stop
+                        fwd_sl[h] = (stop / base - 1) * 100 if hit else fwd[h]
+                        continue
+                    _xp, xdate = data.exec_fill(code, common[i + h], args.execution)
+                    if edate is None or xdate is None:
+                        fwd_sl[h] = fwd[h]
+                        continue
+                    if args.execution != "close" and entry <= stop:
+                        fwd_sl[h] = 0.0
+                        continue
+                    if args.execution == "next_open":
+                        win = (d.index >= edate) & (d.index < xdate)
+                    elif args.execution == "next_close":
+                        win = (d.index > edate) & (d.index <= xdate)
+                    else:
+                        win = (d.index > date) & (d.index <= common[i + h])
+                    lows = d["Low"].loc[win]
+                    hit = len(lows) and float(lows.min()) <= stop
+                    fwd_sl[h] = (stop / entry - 1) * 100 if hit else fwd[h]
                 s["fwd_sl"] = fwd_sl
                 day_sigs.append(s)
             except Exception:
@@ -759,6 +790,8 @@ def main():
     payload.setdefault("runs", {})[run_key] = {
         "label": f"{args.years} 年 / 每 {args.every} 交易日換股 / 前 {args.topn} 名",
         "every": args.every,
+        "engine": engine_note(args),
+        "start": args.start,
         # 資料版本記在**這個 run** 上，不放整份檔案的 meta：其他 run 沒有重算，
         # 放 meta 會替它們的舊數字背書。
         "data_snapshot": snap.describe(),
@@ -767,8 +800,9 @@ def main():
         "insufficient_inputs": blocked,
         "universe": (f"全部上市（價格快照 {snap.id} 中 {len(codes)} 檔）；"
                      f"每期取近20日均額 ≥2000萬且流動性前 {args.stocks} 名"),
-        "caveats": {"survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）"
-                                     "仍在上市的公司，期間內已下市者不在樣本中，數字偏樂觀")},
+        "caveats": {"survivorship": survivorship_note(
+            snap, f"股票池取自價格快照建立日（{snap.built_date.date()}）"
+                  "仍在上市的公司，期間內已下市者不在樣本中，數字偏樂觀", loaded=enriched)},
         "periods": len(rebal),
         "benchmark_return": {str(h): round(stat.mean(bench_all[h]), 2)
                              for h in FWD if bench_all[h]},

@@ -44,6 +44,7 @@ from services.ui import (
     strategy_caption, strategy_table, cross_evidence, pe_addon_note,
     backtest_method_note, nonoverlap_note, dist_basis_note, exit_plan,
     hold_longer_note as _hold_longer_note, cmp_periods as _cmp_periods,
+    limits_note as _limits_note,
     trend_delta_badge,
     pe_badge, pe_inline, horizon_cells, evidence_badge, rr_cell,
     threshold_note, buy_bar as trend_buy_bar,
@@ -3426,9 +3427,7 @@ def render_portfolio_page():
 """ + _hold_longer_note() + """
 而且每次換股都要付 0.585% 的手續費與證交稅，短進短出會被成本吃掉。
 
-⚠️ **限制**：""" + f"{_cmp_periods() or '—'} 期" + """、近 3 年，期間以多頭為主；且有存活者偏誤
-（已下市公司不在樣本內）。這是**一籃子 10 檔重複 139 次**的統計優勢，
-不是對單一檔股票的預測——贏大盤的期數比率 66%，代表每 3 次仍有 1 次落後。
+⚠️ **限制**：""" + _limits_note() + """
 詳見 `BACKTEST_FINDINGS.md`。
 """)
 

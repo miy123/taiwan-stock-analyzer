@@ -38,7 +38,8 @@ if ROOT not in sys.path:
 from services import backtest_engine as be                        # noqa: E402
 from services.backtest_engine import (                             # noqa: E402
     ResearchData, score_grid, simulate, benchmark, perf_summary, max_drawdown,
-    LEGACY, SELL_COST, BUY_COST, MIN_HISTORY, min_len_for, GAP_DAY_SHARE, GAP_DAY_MIN,
+    LEGACY, SELL_COST, BUY_COST, MIN_HISTORY, min_len_for, GAP_DAY_SHARE, GAP_DAY_MIN, official_guard,
+    survivorship_free, survivorship_note,
 )
 from services.sector import freeze_industry_map                    # noqa: E402
 from services.strategies import STRATEGIES                         # noqa: E402
@@ -627,6 +628,236 @@ def test_gap_day_is_not_a_halt():
     assert c30 not in [x[1] for x in d.universe(lone, 40, 1.0, mode="pit")], "停牌當天排除"
 
 
+class _OfficialSnap:
+    """官方快照的最小替身：有下市日期、沒有資料缺口。"""
+    official = True
+
+    def __init__(self, delisted):
+        self._dl = delisted
+
+    def delisted(self, market="listed"):
+        return dict(self._dl)
+
+
+def _delist_data(delisted=True):
+    """
+    S：d0~d7 有成交（d6 收 80、d7 收 60 是最後一筆），d8（2024-01-11）終止上市，之後沒有 K 棒。
+    T：d0~d11 在 100，d12、d13 漲到 110。delisted=False 時沒有下市資訊（Yahoo 快照的情況：序列只是結束了）。
+    """
+    idx = pd.bdate_range("2024-01-01", periods=14)
+    sc = [100.0] * 6 + [80.0, 60.0]
+    tc = [100.0] * 12 + [110.0, 110.0]
+    s_ = pd.DataFrame({"Open": sc, "Close": sc, "Volume": [1000.0] * 8}, index=idx[:8])
+    t_ = pd.DataFrame({"Open": tc, "Close": tc, "Volume": [1000.0] * 14}, index=idx)
+    snap = _OfficialSnap({"S": "2024-01-11"}) if delisted else None
+    return ResearchData({"S": s_, "T": t_}, snap=snap)
+
+
+def test_delisted_holding_is_liquidated():
+    """
+    下市的持股在下一個換股點以最後收盤（60）出清，不管出場規則；沒有下市資訊時只能一直凍結著。
+    換股網格 d2、d6、d10、d12，次日開盤成交 → d3、d7、d11。S 在 d7 還有成交，d11 已下市。
+    """
+    gg = [2, 6, 10, 12]
+    closes = {"S": 100.0, "T": 100.0}
+    bk = [entry(["S", "T"], closes), entry(["S", "T"], closes),
+          entry(["T"], {"T": 100.0}), entry(["T"], {"T": 100.0})]
+    for mode, kw in (("time", {"hold_days": 1000}), ("rank", {}), ("bar", {"buy_bar": 0})):
+        d = _delist_data()
+        assert d.liquidated("S", 11) and not d.liquidated("S", 7) and not d.liquidated("T", 11)
+        assert d.mark_at("S", 11, "next_open") == (60.0, False), "下市後照樣不能買"
+        s = simulate(d, gg, bk, topn=2, step=1, exit_mode=mode, grid_days=4,
+                     execution="next_open", missing="own", reweight="drift", mark="daily", **kw)
+        assert s["lives"] == [8] and s["open_at_end"] == 1, f"{mode}：S 在 d11 出清（持有 2 期）"
+        # d7 兩檔重設成各半（S 在 60），d11 賣掉 S 那一半、全部換成 T，T 到 d13 漲 10%
+        close_to(s["curve"][-1] / s["curve"][-2],
+                 (1 - (0.5 * SELL_COST + 0.5 * BUY_COST) / 100) * 1.10,
+                 what=f"{mode}：出清那一期付換股成本、全部吃到 T 的漲幅")
+        assert s["eq"] < 0.9
+        frozen = simulate(_delist_data(delisted=False), gg, bk, topn=2, step=1, exit_mode=mode,
+                          grid_days=4, execution="next_open", missing="own", reweight="drift",
+                          mark="daily", **kw)
+        assert frozen["open_at_end"] == 2 and frozen["lives"] == [], "沒有下市資訊：只能凍結"
+    b = benchmark(_delist_data(), gg, bk, execution="next_open", missing="own", mark="grid")
+    nb = benchmark(_delist_data(delisted=False), gg, bk, execution="next_open", missing="own", mark="grid")
+    close_to(b["rets"][0], (60 / 100 - 1) / 2, what="S 從 d3 的 100 跌到最後收盤 60")
+    close_to(b["rets"][1], 0.0, what="d7 之後 S 不再有 K 棒，價格停在 60")
+    close_to(b["rets"][2], 0.10, what="基準：S 出清後全部換成 T")
+    close_to(nb["rets"][2], 0.05, what="沒有下市資訊：S 的一半權重一直凍結")
+    # 下市的股票即使出現在選股名單裡也買不到
+    bk2 = bk[:2] + [entry(["S", "T"], closes), entry(["T"], {"T": 100.0})]
+    s2 = simulate(_delist_data(), gg, bk2, topn=2, step=1, exit_mode="rank", grid_days=4,
+                  execution="next_open", missing="own", reweight="drift", mark="grid")
+    assert s2["open_at_end"] == 1 and s2["lives"] == [8]
+
+
+def test_delisted_not_in_universe_nor_bought_with_close_execution():
+    """
+    審查抓到的三個出口：
+      · 股票池「最後一根在 7 天內」會讓剛下市的股票多留幾天 → 下市日（含）之後一律不收（舊股票池也一樣）；
+      · 收盤成交時 mark_at 一律回「能交易」→ 已下市的股票會被買進、或持有中的被再買回 → 一律不買；
+      · exec_fill 在序列還沒開始時，不能把進場與出場都順延到第一根（0050 假 0% 報酬）。
+    """
+    frames = synth_frames(n_stocks=60, n_days=420, seed=41)
+    freeze_synthetic_industries(frames)
+    cut = dict(frames)
+    cut["1059"] = frames["1059"].iloc[:351]                       # 最後一根是第 350 天
+    idx = frames["1000"].index
+    class _Snap(_OfficialSnap):
+        def raw_closes(self, codes, period="5y", market="listed"):
+            return {c: cut[c]["Close"] for c in codes}
+    snap = _Snap({"1059": idx[352].date().isoformat()})           # 第 352 天終止上市
+    d = ResearchData.from_frames(cut, snap=snap)
+    members = lambda day, mode: [x[1] for x in d.universe(idx[day], 60, 1.0, mode=mode)]
+    assert "1059" in members(351, "pit"), "下市日以前（停止買賣前的最後幾天）照常"
+    for mode in ("pit", "legacy"):
+        assert "1059" not in members(352, mode) and "1059" not in members(355, mode), mode
+    assert d.gone_on("1059", idx[352]) and not d.gone_on("1059", idx[351]) and not d.gone_on("1000", idx[400])
+
+    late = ResearchData({"X": frames["1000"].iloc[10:]})
+    assert late.exec_fill("X", idx[5], "next_open") == (None, None), "序列還沒開始：沒有價格可成交"
+    assert late.exec_fill("X", idx[10], "next_open")[1] == idx[11]
+
+    gg = [2, 6, 10, 12]
+    closes = {"S": 100.0, "T": 100.0}
+    bk = [entry(["T"], {"T": 100.0}), entry(["T"], {"T": 100.0}),
+          entry(["S", "T"], closes), entry(["T"], {"T": 100.0})]          # d10 的名單裡誤收了已下市的 S
+    s1 = simulate(_delist_data(), gg, bk, topn=2, step=1, exit_mode="rank", grid_days=4,
+                  execution="close", missing="own", reweight="drift", mark="grid")
+    assert s1["open_at_end"] == 1 and s1["lives"] == [], "收盤成交也不能買已下市的股票"
+    bk2 = [entry(["S", "T"], closes), entry(["S", "T"], closes),
+           entry(["S", "T"], closes), entry(["T"], {"T": 100.0})]
+    s2 = simulate(_delist_data(), gg, bk2, topn=2, step=1, exit_mode="rank", grid_days=4,
+                  execution="close", missing="own", reweight="drift", mark="grid")
+    assert s2["lives"] == [8] and s2["open_at_end"] == 1, "持有中的已下市股出清後不能再買回"
+    b = benchmark(_delist_data(), gg, bk, execution="close", missing="own", mark="grid")
+    close_to(b["rets"][2], 0.10, what="基準（收盤成交）也不能買已下市的 S：d10 起只持有 T，吃到 T 全部的漲幅")
+    # 出清日就是終止上市日那天的換股點，不能提早：下市日前一天還掛牌（最後一根在更早也一樣）
+    idx = pd.bdate_range("2024-01-01", periods=14)
+    sc = [100.0] * 6 + [80.0, 60.0]
+    s_ = pd.DataFrame({"Open": sc, "Close": sc, "Volume": [1000.0] * 8}, index=idx[:8])
+    t_ = pd.DataFrame({"Open": [100.0] * 14, "Close": [100.0] * 14, "Volume": [1000.0] * 14}, index=idx)
+    late = ResearchData({"S": s_, "T": t_}, snap=_OfficialSnap({"S": idx[11].date().isoformat()}))   # 週二終止上市
+    assert not late.liquidated("S", 10) and late.liquidated("S", 11), "前一天（週一）還不能出清"
+
+
+def test_official_snapshot_has_no_gap_days():
+    """官方資料的零量就是沒有成交：即使同一天很多檔零量，也照樣算停牌。"""
+    frames = synth_frames(n_stocks=40, n_days=420, seed=17)
+    freeze_synthetic_industries(frames)
+    day = sorted(frames["1000"].index)[330]
+    g = {}
+    for i, (c, f) in enumerate(sorted(frames.items())):
+        f = f.copy()
+        if i < 25:
+            f.loc[day, "Volume"] = 0.0
+        g[c] = f
+    yahoo = ResearchData.from_frames(g)
+    official = ResearchData.from_frames(g, snap=_OfficialSnap({}))
+    assert day in yahoo.gap_days and not official.gap_days
+    c0 = sorted(g)[0]
+    pos = official.enriched[c0].index.get_loc(day)
+    assert official.halted(c0, pos) and not yahoo.halted(c0, pos)
+
+
+def test_survivorship_free_counts_loaded_codes():
+    """官方快照、而且實際載入了已下市的公司，才算沒有生存者偏誤（--pool 開小了一檔都載不到）。"""
+    off = _OfficialSnap({"S": "2024-01-11", "Q": "2020-05-05"})
+    assert survivorship_free(off, ["S", "T"]) and survivorship_free(off, {"Q": 1})
+    assert not survivorship_free(off, ["T", "U"]) and not survivorship_free(off, [])
+
+    class _Yahoo:
+        official = False
+    assert not survivorship_free(_Yahoo(), ["S"])
+    note = survivorship_note(off, "yahoo text", loaded=["T"])
+    assert "數字偏樂觀" in note and "沒有生存者偏誤" not in note
+    assert "沒有生存者偏誤" in survivorship_note(off, "yahoo text", loaded=["S", "T"])
+    assert survivorship_note(_Yahoo(), "yahoo text", loaded=["S"]) == "yahoo text"
+
+
+def test_official_guard():
+    """官方快照配上會丟掉下市股的舊做法（--forward legacy、--missing drop）要停下來。"""
+    off = _OfficialSnap({})
+    off.id = "20261106-0000-twse"
+    assert official_guard(off, forward="legacy") and official_guard(off, missing="drop")
+    assert official_guard(off, forward="market") is None and official_guard(off, missing="own") is None
+
+    class _Yahoo:
+        official, id = False, "20261022-1737"
+    assert official_guard(_Yahoo(), forward="legacy") is None, "Yahoo 快照的舊設定照常可以重現舊結果"
+    assert official_guard(_Yahoo(), missing="drop") is None
+
+
+def test_rows_use_point_in_time_industries():
+    """
+    rows() 在 2007-07-02 拆分類以前要把當年的總類凍結成全域那份：策略的族群排名與同業本益比讀的是它。
+    用現在的細分類會讓「其他電子」在 2005～2006 年有一半成員是之後下市的公司（用未來資訊分組）。
+    """
+    from services.sector import industry_map as frozen_now
+    frames = synth_frames(n_stocks=12, n_days=300, seed=33)
+    cur = {c: {"code": "24", "name": "半導體"} for c in frames}
+    pre = {c: {"code": "13", "name": "電子工業"} for c in frames}
+
+    class _Snap(_OfficialSnap):
+        calls = []
+
+        def industry_map(self, date=None):
+            self.calls.append(date)
+            return pre if (date is not None and date < pd.Timestamp("2007-07-02")) else cur
+
+        def raw_closes(self, codes, period="5y", market="listed"):
+            return {c: frames[c]["Close"] for c in codes}
+    d = ResearchData.from_frames(frames, snap=_Snap({}))
+    # 合成資料的日期在 2020 年：用細分類；把日期假裝成 2005 年：用總類
+    date = d.common[280]
+    cand = d.universe(date, 12, 1.0, mode="pit")
+    d.rows(date, cand)
+    assert frozen_now() == cur
+    d.index_shift = None
+    d._use_industries(pd.Timestamp("2005-06-01"))
+    assert frozen_now() == pre, "拆分以前要凍結總類"
+    d._use_industries(pd.Timestamp("2005-06-02"))
+    assert frozen_now() == pre
+    d._use_industries(date)
+    assert frozen_now() == cur
+    assert ResearchData.from_frames(frames).industry_map(pd.Timestamp("2005-06-01")) is not None, "沒有快照也要能呼叫"
+
+
+def test_official_pe_replaces_eps_timeline():
+    """官方快照：rows(pe=True) 的本益比就是證交所當天的本益比（虧損是空值），不碰 EPS 時間軸。"""
+    frames = synth_frames(n_stocks=12, n_days=300, seed=31)
+    imap = {c: {"code": "01", "name": "產業甲"} for c in frames}     # 同業要 ≥ PEER_MIN_N 檔才有中位數
+    freeze_industry_map(imap)
+    pes = {c: pd.Series(np.where((np.arange(len(f)) + int(c)) % 7 == 0, np.nan,
+                                 10.0 + int(c) % 9 + np.arange(len(f)) / 1000), index=f.index)
+           for c, f in frames.items()}
+
+    class _Snap(_OfficialSnap):
+        def official_pe(self, codes, period="5y", market="listed"):
+            return {c: pes[c] for c in codes}
+
+        def industry_map(self):
+            return imap
+
+        def raw_closes(self, codes, period="5y", market="listed"):
+            return {c: frames[c]["Close"] for c in codes}
+
+    d = ResearchData.from_frames(frames, snap=_Snap({}))
+    assert d.pe_source == "twse_daily"
+    date = d.common[280]
+    cand = d.universe(date, 12, 1.0, mode="pit")
+    rows = d.rows(date, cand, pe=True)
+    assert rows and d._eps is None, "官方快照不該去建 EPS 時間軸"
+    for r in rows:
+        want = pes[r["stock_id"]].iloc[r["_pos"]]
+        if want == want:
+            close_to(r["pe_ratio"], want, what="證交所當天的本益比")
+        else:
+            assert r["pe_ratio"] is None, "虧損（空值）要是 None"
+    assert any(r.get("pe_rel_pct") is not None for r in rows), "相對同業也要算得出來"
+    assert ResearchData.from_frames(frames).pe_source == "eps_timeline"
+
+
 def _ref_gap_days(frames):
     """參考實作：同一天有資料的股票裡，零成交 ≥ GAP_DAY_SHARE 且 ≥ GAP_DAY_MIN 檔。"""
     days = sorted(set().union(*[f.index for f in frames.values()]))
@@ -967,6 +1198,52 @@ def test_load_threshold():
     loaded = ResearchData.load(_Snap())                           # 預設門檻也要是新的
     assert "9999" in loaded.enriched
     assert loaded.universe(last, 60, 1.0, mode="pit")[0][1] == "9999"
+
+
+def test_grid_start_date():
+    """grid(start=日期)：第一個換股日是那一天或之後第一個交易日，而且仍要滿足最少歷史。"""
+    frames = synth_frames(n_stocks=5, n_days=420, seed=31)
+    data = ResearchData(frames)
+    c = data.common
+    g = data.grid(99, 5, fwd_max=60, start=c[300])
+    assert g[0] == 300 and g[1] == 305 and g[-1] < len(c) - 61
+    mon = next(i for i in range(300, 320) if c[i].weekday() == 0)
+    g2 = data.grid(99, 5, fwd_max=60, start=c[mon] - pd.Timedelta(days=2), phase=2)   # 前一個星期六
+    assert g2[0] == mon + 2, "落在非交易日就從下一個交易日起算"
+    g3 = data.grid(99, 5, fwd_max=0, start=c[10])
+    assert g3[0] == MIN_HISTORY, "起始日太早時仍要有 260 列歷史"
+    g4 = data.grid(None, 1, fwd_max=60)
+    assert g4[0] == MIN_HISTORY and g4[-1] == len(c) - 62 and g4 == list(range(MIN_HISTORY, len(c) - 61)), \
+        "years=None：全部歷史，每天都是進場點"
+    long_ = ResearchData(synth_frames(n_stocks=3, n_days=1600, seed=32))     # 超過 5 年：不能偷偷只取最近 5 年
+    g5 = long_.grid(None, 1, fwd_max=60)
+    assert g5[0] == MIN_HISTORY and len(g5) == 1600 - 61 - MIN_HISTORY
+    assert long_.grid(5, 1, fwd_max=60)[0] == 1600 - 5 * 252, "years=5 才是最近 5 年"
+
+
+def test_regress_nonoverlap():
+    """
+    重疊序列的 beta／alpha：每 stride 期取一個再迴歸、所有起始位移都做。
+    已知答案：y = a + b·x（沒有雜訊）時每個子樣本都精確還原 a、b；有雜訊時 b 仍估得準。
+    """
+    from services.backtest_stats import regress_nonoverlap
+    rng = np.random.default_rng(7)
+    xd = rng.normal(0.05, 1.0, 2060)
+    x = np.array([xd[i:i + 60].sum() for i in range(2000)])          # 持有 60 天、每天進場
+    g = regress_nonoverlap(0.4 + 1.3 * x, x, 60)
+    assert g["subsamples"] == 60 and g["n"] in (33, 34)
+    for k in ("alpha", "alpha_min", "alpha_max"):
+        close_to(g[k], 0.4, eps=1e-9, what=k)
+    for k in ("beta", "beta_min", "beta_max"):
+        close_to(g[k], 1.3, eps=1e-9, what=k)
+    # 無風險利率：兩邊都先扣掉，y = rf + 1.3(x − rf) 的 alpha 是 0
+    g2 = regress_nonoverlap(0.5 + 1.3 * (x - 0.5), x, 60, rf=0.5)
+    close_to(g2["alpha"], 0.0, eps=1e-9, what="扣掉無風險利率後沒有 alpha")
+    ed = rng.normal(0, 0.5, 2060)
+    noisy = 1.3 * x + np.array([ed[i:i + 60].sum() for i in range(2000)])
+    g3 = regress_nonoverlap(noisy, x, 60)
+    assert abs(g3["beta"] - 1.3) < 0.1 and g3["beta_min"] <= g3["beta"] <= g3["beta_max"]
+    assert regress_nonoverlap(x[:5], x[:5], 60) is None, "每組不到 3 期就不做"
 
 
 def test_perf_summary_beta_alpha():

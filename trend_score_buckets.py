@@ -9,6 +9,13 @@
 
 也順便回答「分數越高是不是真的越好」：對每個十分位算後續超額報酬，
 看單調性，而不是只看前 10 名。
+
+資料、取樣日、股票池與持有期報酬走共用引擎（services/backtest_engine）。第 5 步起預設是：
+最新的證交所官方快照（含已下市公司）、全部歷史、每個交易日都取樣（等於所有相位一起算）、
+股票池 pit、次日開盤成交、大盤日曆持有期（見 `add_research_args`）。重現第 5 步以前的結果：
+    python3 trend_score_buckets.py --snapshot 20261022-1737 --years 3 --every 5 \
+        --universe legacy --execution close --forward legacy
+（舊的持有期報酬會把「持有期間下市」的股票事先剔除，所以官方快照不准配 --forward legacy。）
 """
 
 import argparse
@@ -20,13 +27,13 @@ import numpy as np
 
 from services import trial_ledger as ledger
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
-from services.technical import calculate_indicators
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS
-from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe, significance,
+from services.backtest_stats import t_stat, t_newey_west, nonoverlap, significance
+from services.backtest_engine import (
+    ResearchData, MIN_HISTORY, min_len_for, add_research_args, check_research_args, engine_note, official_guard,
+    survivorship_note,
 )
 
-MIN_HISTORY = 260
 FWD = [20, 40, 60]
 
 
@@ -34,35 +41,35 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pool", type=int, default=0)      # 0 ＝全部上市
     ap.add_argument("--stocks", type=int, default=400)   # 每期可投資前 N 檔
-    ap.add_argument("--every", type=int, default=5)
-    ap.add_argument("--years", type=float, default=3.0)
+    ap.add_argument("--every", type=int, default=1,
+                    help="每幾個交易日一個進場點（預設 1：每天都進場，等於把所有相位一起算）")
+    ap.add_argument("--years", type=float, default=None,
+                    help="只看最近幾年（預設：快照裡的全部歷史；第 5 步以前是 3.0）")
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    add_research_args(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
+    check_research_args(ap, args)
 
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    bad = official_guard(snap, forward=args.forward)
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
     codes = snap.pool(args.pool)
-    frames = snap.history(codes, period="5y")
-    enriched = {}
-    for c, d in frames.items():
-        if len(d) >= MIN_HISTORY + max(FWD):
-            try:
-                enriched[c] = calculate_indicators(d)
-            except Exception:
-                pass
+    period = "max" if (args.start or args.years is None) else "5y"
+    data = ResearchData.load(snap, period=period, pool=args.pool,
+                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
+    enriched, common = data.enriched, data.common
     print(f"可用 {len(enriched)} 檔")
 
-    common = None
-    for d in enriched.values():
-        common = d.index if common is None else common.union(d.index)
-    common = common.sort_values()
-    start_i = max(MIN_HISTORY, len(common) - int(args.years * 252))
-    end_i = len(common) - max(FWD) - 1
-    dates = list(range(start_i, end_i, args.every))
-    print(f"取樣日 {len(dates)} 個（{common[start_i].date()} ~ {common[end_i].date()}）\n")
+    dates = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
+    if not dates:
+        sys.exit("沒有任何取樣日（資料太短，或 --start 太晚）")
+    print(f"取樣日 {len(dates)} 個（{common[dates[0]].date()} ~ "
+          f"{common[len(common) - max(FWD) - 1].date()}）\n")
 
     BUCKETS = [(0, 10), (10, 20), (20, 30), (30, 40), (40, 50),
                (50, 60), (60, 70), (70, 80), (80, 90), (90, 101)]
@@ -77,18 +84,14 @@ def main():
             print(f"  {k}/{len(dates)}  {date.date()}", flush=True)
         # 可投資範圍由**當日**流動性決定（不是用今天的成交金額回頭挑池子）
         day = []
-        for _to, code, pos in pit_universe(enriched, date, MIN_HISTORY,
-                                           args.min_turnover, args.stocks):
-            d = enriched[code]
-            sl = d.iloc[:pos + 1]
+        for _to, code, pos in data.universe(date, args.stocks, args.min_turnover, mode=args.universe):
+            sl = enriched[code].iloc[:pos + 1]
             close = float(sl["Close"].iloc[-1])
-            fwd, ok = {}, True
-            for h in FWD:
-                if pos + h >= len(d):
-                    ok = False
-                    break
-                fwd[h] = (float(d["Close"].iloc[pos + h]) / close - 1) * 100
-            if not ok:
+            # 舊做法（--forward legacy）：該股自己的第 h 列，未來不足 h 列就剔除（用到未來資訊）
+            fwd = data.forward_returns({"stock_id": code, "_pos": pos, "_close": close}, di, FWD,
+                                       execution=args.execution,
+                                       calendar="own" if args.forward == "legacy" else "market")
+            if fwd is None:
                 continue
             day.append({"f": raw_factors(sl), "fwd": fwd})
 
@@ -151,14 +154,17 @@ def main():
     # 落地供 App 引用 —— UI 不該再寫死任何分桶數字（寫死的那份已經過期兩次了）
     out = {"periods": len(dates), "buckets": {},
            "data_snapshot": snap.describe(),
+           "engine": engine_note(args),
+           "start": args.start,
            # 方法與限制跟著檔案走，畫面才引用得到（見 ui.backtest_method_note）
            "every": args.every,
            "universe": {"pool": len(codes), "per_period_cap": args.stocks,
                         "selection": "每個取樣日各自用當日往前 20 日的平均成交金額排序取前 N 檔"},
            "caveats": {
                "t_stat": ("t 值為 Newey-West（Bartlett kernel，lag = 持有天數/換股間隔 − 1）。它在重疊視窗下仍會偏大，所以顯著與否用模擬校準的門檻（t_crit、p_value），不是 1.96；significant 就是這個判定。同時比好幾個策略時沒有校正多重檢定；`t_raw` 是未修正的舊算法，僅供對照"),
-               "survivorship": (f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
-                                "期間內已下市者不在樣本中，數字偏樂觀"),
+               "survivorship": survivorship_note(
+                   snap, f"股票池取自價格快照建立日（{snap.built_date.date()}）仍在上市的公司，"
+                         "期間內已下市者不在樣本中，數字偏樂觀", loaded=enriched),
            }}
     for h in FWD:
         rows = []

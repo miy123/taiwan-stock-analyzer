@@ -423,6 +423,14 @@ def cells_strategy_comparison(p, walk_forward=True):
             out.append(cell("strategy", k, h, r.get("t"), r.get("periods"), every, r.get("excess")))
             if isinstance(r.get("paired_vs_trend"), dict):
                 out.append(_paired("paired_vs_trend", k, h, r["paired_vs_trend"], every))
+            if isinstance(r.get("vs_0050"), dict):
+                v = r["vs_0050"]
+                out.append(cell("vs_0050", k, h, v.get("t"), v.get("periods"), every, v.get("excess")))
+            # alpha 的 t 沒有校準（不重疊迴歸），只記估計值、不進校正
+            for bn, g in ((r.get("beta_alpha") or {}).items()):
+                if isinstance(g, dict):
+                    out.append(cell(f"alpha_{bn}", k, h, None, None, every, g.get("alpha_annual"),
+                                    kind="alpha_annual"))
         if walk_forward:
             for hk, wf in (rec.get("walk_forward") or {}).items():
                 for half in ("first_half", "second_half"):

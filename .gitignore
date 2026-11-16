@@ -30,3 +30,7 @@ market_distribution.json
 # 價格快照：研究腳本的唯一價格來源（python3 build_price_snapshot.py 建立）。
 # 每份數百 MB，而且是「某一天」下載的資料，不進版控。
 .pricesnap/
+
+# 證交所官方逐日行情與公司行動的原始回應（python3 fetch_twse_history.py 下載）。
+# 約 150 MB、可重新下載，不進版控。
+.twsecache/

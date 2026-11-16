@@ -8,7 +8,15 @@
   · 同一個模型，持有多久勝率最高
 
 用法:
-    python3 score_threshold_analysis.py [--stocks N] [--every N] [--years N]
+    python3 score_threshold_analysis.py [--every N] [--years N]
+    python3 score_threshold_analysis.py --start 2005-01-03 --every 1 [--stocks N]
+
+資料、換股日與持有期報酬走共用引擎（services/backtest_engine）。第 5 步起預設是新設定：
+股票池 pit（當日未還原成交金額前 --stocks 檔、同樣 2000 萬門檻、排除停牌、過期與已下市的資料）、
+次日開盤成交、大盤日曆持有期，快照預設用最新的證交所官方快照。重現第 5 步以前的結果：
+    python3 score_threshold_analysis.py --snapshot 20261022-1737 --universe legacy --execution close --forward legacy
+舊的股票池（--universe legacy）是每個換股日納入**所有**近 20 日「還原收盤 × 量」平均 ≥ 2000 萬的股票
+（不設檔數上限，停牌的也照算）。
 """
 
 import argparse
@@ -20,16 +28,18 @@ sys.path.insert(0, ".")
 
 from services import trial_ledger as ledger
 from services.technical import (
-    calculate_indicators, calculate_technical_score, calculate_horizon_scores,
-    analyze_volume_price,
+    calculate_technical_score, calculate_horizon_scores, analyze_volume_price,
 )
 from services.potential import calculate_potential_score
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
+from services.backtest_engine import (
+    ResearchData, MIN_HISTORY, min_len_for, add_research_args, check_research_args, engine_note, official_guard,
+)
 
 FWD = (5, 20, 60)
 HZ_NAME = {5: "1週", 20: "1個月", 60: "3個月"}
-MIN_HISTORY = 260
 ROUND_TRIP_COST = 0.585
+MIN_TURNOVER = 2e7          # 近 20 日平均成交金額門檻（兩種股票池都用）
 
 # 分數桶邊界（左閉右開）
 BUCKETS = [(0, 35), (35, 45), (45, 50), (50, 55), (55, 60),
@@ -51,39 +61,35 @@ SCORE_TYPES = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stocks", type=int, default=450)
+    ap.add_argument("--stocks", type=int, default=450,
+                    help="--universe pit 時每期取當日成交金額前 N 檔（舊設定不設上限）")
     ap.add_argument("--pool", type=int, default=0)      # 0 ＝全部上市
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--years", type=float, default=5.0)
+    add_research_args(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
+    check_research_args(ap, args)
 
     print("① 讀取價格快照…")
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    bad = official_guard(snap, forward=args.forward)
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
-    codes = snap.pool(args.pool)
-    frames = snap.history(codes, period="5y")
-
     print("② 計算指標…")
-    enriched = {}
-    for c, d in frames.items():
-        try:
-            if len(d) >= MIN_HISTORY + max(FWD):
-                enriched[c] = calculate_indicators(d)
-        except Exception:
-            pass
+    data = ResearchData.load(snap, period="max" if args.start else "5y", pool=args.pool,
+                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
+    enriched, common = data.enriched, data.common
     print(f"   {len(enriched)} 檔可用")
 
-    common = None
-    for d in enriched.values():
-        common = d.index if common is None else common.union(d.index)
-    common = common.sort_values()
-    start_i = max(MIN_HISTORY, len(common) - int(args.years * 252))
-    end_i = len(common) - max(FWD) - 1
-    rebal = list(range(start_i, end_i, args.every))
-    print(f"③ 換股日 {len(rebal)} 個（{common[start_i].date()} ~ {common[end_i].date()}）\n")
+    rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
+    if not rebal:
+        sys.exit("沒有任何換股日（資料太短，或 --start 太晚）")
+    print(f"③ 換股日 {len(rebal)} 個（{common[rebal[0]].date()} ~ "
+          f"{common[len(common) - max(FWD) - 1].date()}）\n")
 
     # obs[score_type][bucket_idx][horizon] = list of (ret, excess)
     obs = {k: {i: {h: [] for h in FWD} for i in range(len(BUCKETS))}
@@ -92,24 +98,35 @@ def main():
     for n, i in enumerate(rebal, 1):
         date = common[i]
         day = []
-        for code, d in enriched.items():
+        if args.universe == "pit":
+            members = [(code, pos) for _to, code, pos in
+                       data.universe(date, args.stocks, MIN_TURNOVER, mode="pit")]
+        else:
+            members = [(code, None) for code in enriched]
+        for code, pos in members:
+            d = enriched[code]
             try:
-                sl = d.loc[:date]
-                if len(sl) < MIN_HISTORY:
-                    continue
-                if float((sl["Close"] * sl["Volume"]).tail(20).mean()) < 2e7:
-                    continue
+                if pos is None:
+                    # 舊做法：近 20 日（還原收盤 × 量）平均 ≥ 2000 萬就算，不設上限、不看是否停牌。
+                    # 已經下市的不算（官方快照才有下市日）：否則它最後 20 根一直留著，每天都以 0% 報酬入選
+                    if data.gone_on(code, date):
+                        continue
+                    sl = d.loc[:date]
+                    if len(sl) < MIN_HISTORY:
+                        continue
+                    if float((sl["Close"] * sl["Volume"]).tail(20).mean()) < MIN_TURNOVER:
+                        continue
+                    pos = d.index.get_indexer([date], method="ffill")[0]
+                else:
+                    sl = d.iloc[:pos + 1]
                 base = float(sl["Close"].iloc[-1])
                 if base <= 0:
                     continue
-                pos = d.index.get_indexer([date], method="ffill")[0]
-                fwd, ok = {}, True
-                for h in FWD:
-                    if pos + h < len(d):
-                        fwd[h] = (float(d["Close"].iloc[pos + h]) / base - 1) * 100
-                    else:
-                        ok = False
-                if not ok:
+                # 舊做法（--forward legacy）：該股自己的第 h 列，未來不足 h 列就剔除（用到未來資訊）
+                fwd = data.forward_returns({"stock_id": code, "_pos": pos, "_close": base}, i, FWD,
+                                           execution=args.execution,
+                                           calendar="own" if args.forward == "legacy" else "market")
+                if fwd is None:
                     continue
                 hz = calculate_horizon_scores(sl)
                 tech, _ = calculate_technical_score(sl)
@@ -157,16 +174,16 @@ def main():
             cells, n_any = [], 0
             rec = {"range": f"{lo}-{hi if hi <= 100 else 100}"}
             for h in FWD:
-                data = obs[st_name][bi][h]
-                if len(data) < 50:
+                ob = obs[st_name][bi][h]
+                if len(ob) < 50:
                     cells.append(("—", "—"))
                     continue
-                n_any = len(data)
-                wr = sum(1 for r, _ in data if r > 0) / len(data) * 100
-                ex = stat.mean(e for _, e in data)
+                n_any = len(ob)
+                wr = sum(1 for r, _ in ob if r > 0) / len(ob) * 100
+                ex = stat.mean(e for _, e in ob)
                 cells.append((f"{wr:.1f}%", f"{ex:+.2f}%"))
                 rec[h] = {"win_rate": round(wr, 1), "excess": round(ex, 2),
-                          "n": len(data)}
+                          "n": len(ob)}
             if n_any:
                 line = f"{rec['range']:<12}{n_any:>8}"
                 for wr, ex in cells:
@@ -210,6 +227,8 @@ def main():
 
     import json
     payload = {"data_snapshot": snap.describe(),
+               "engine": engine_note(args),
+               "start": args.start,
                "buckets": [f"{lo}-{hi}" for lo, hi in BUCKETS],
                "periods": len(rebal), "scores": summary}
     with open("score_thresholds.json", "w", encoding="utf-8") as f:

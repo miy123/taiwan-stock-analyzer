@@ -924,8 +924,42 @@ def backtest_method_note(hold_days: int = 60) -> str:
                  "持有期重疊時 1.96 太寬鬆）。同時比好幾個策略時，挑出來最好的那個"
                  "還要再打折（多重檢定沒有校正）。")
     if cv.get("survivorship"):
-        lines.append(f"⚠️ **生存者偏誤**：{cv['survivorship']}。")
+        if m.get("survivorship_free"):
+            lines.append(f"**樣本**：{cv['survivorship']}。")
+        else:
+            lines.append(f"⚠️ **生存者偏誤**：{cv['survivorship']}。")
     return "\n\n".join("・" + x for x in lines)
+
+
+def limits_note(strategy_key: str = "trend", hold_days: int = 60) -> str:
+    """
+    持股頁「限制」那段 —— 期數、期間、樣本、贏同池比率與對 0050 的超額全部由策略對照檔生成。
+    先前寫死「近 3 年、139 次、66%、有存活者偏誤」，實證檔換了之後就變成畫面在講另一份資料。
+    ⚠️ 進場時點彼此的持有期重疊（每天進場、抱 3 個月），不能說成「重複 N 次」：
+       獨立的樣本只有約 進場時點 × 換股間隔 ÷ 持有天數 段。
+    """
+    from services.evidence import method_meta, strategy_stats, load_strategy_comparison
+    m = method_meta()
+    if not m.get("periods"):
+        return ""
+    rng = m.get("date_range") or ["—", "—"]
+    st = strategy_stats(strategy_key, hold_days)
+    lab = {20: "1個月", 40: "2個月", 60: "3個月"}.get(hold_days, f"{hold_days}日")
+    sample = ("樣本含期間內已下市的公司（證交所官方行情）" if m.get("survivorship_free")
+              else "有存活者偏誤（已下市公司不在樣本內）")
+    every = m.get("every") or 1
+    blocks = int(m["periods"] * every / hold_days)
+    out = (f"{m['periods']} 個進場時點（{rng[0]} ~ {rng[1]}；持有期彼此重疊，不重疊的{lab}只有約 "
+           f"{blocks} 段）；{sample}。這是**一籃子 {m.get('topn')} 檔**的統計優勢，不是對單一檔股票的預測")
+    if st.get("beat_rate") is not None:
+        lose = 100 - float(st["beat_rate"])
+        out += (f"——持有{lab}贏同池等權的期數比率 {float(st['beat_rate']):.0f}%，"
+                f"代表每 100 次仍有約 {lose:.0f} 次落後")
+    vs = ((load_strategy_comparison().get("strategies", {}).get(strategy_key) or {})
+          .get(f"h{hold_days}") or {}).get("vs_0050") or {}
+    if vs.get("excess") is not None:
+        out += f"；對 0050 平均超額 {float(vs['excess']):+.2f}%"
+    return out + "。"
 
 
 def nonoverlap_note(strategy_key: str, hold_days: int = 60) -> str:

@@ -25,6 +25,7 @@ import numpy as np
 from services import trial_ledger as ledger
 from services.price_snapshot import open_snapshot, add_cli_arg as add_snapshot_arg
 from services.backtest_stats import t_newey_west, t_crit
+from services.backtest_engine import official_guard
 from services.technical import calculate_indicators, calculate_horizon_scores
 
 MIN_HISTORY = 260
@@ -60,6 +61,11 @@ def main():
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    # 這支腳本的持有期報酬是舊做法（該股自己的第 h 列，未來不足就剔除）：配官方快照會把持有期間
+    # 下市的股票事先剔除，生存者偏誤又回來。要跑請指定 Yahoo 快照（--snapshot 20261022-1737）。
+    bad = official_guard(snap, forward="legacy")
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
     codes = snap.pool(args.pool)
     frames = snap.history(codes, period="5y")

@@ -20,6 +20,13 @@ Point-in-time 紀律（避免前視偏誤）：
 
 驗收：+20／+40／+60 交易日（約 1／2／3 個月）的超額報酬
       （超額 = 個股報酬 − 當日全市場等權平均；多頭時人人都漲，絕對報酬會騙人）
+
+資料、換股日與持有期報酬走共用引擎（services/backtest_engine）。第 5 步起預設是新設定：
+股票池 pit（當日未還原成交金額前 --stocks 檔、排除停牌與已下市）、次日開盤成交、大盤日曆持有期，
+快照預設用最新的證交所官方快照（本益比用證交所每日本益比）。重現第 5 步以前的結果：
+    python3 factor_model_research.py --snapshot 20261022-1737 --universe legacy --execution close --forward legacy
+舊的股票池（--universe legacy）是每個換股日納入**所有**「還原收盤 × 20 日均量」≥ --min-turnover 的股票
+（--stocks 在舊設定下沒有作用）。
 """
 
 import argparse
@@ -35,16 +42,16 @@ from services.price_snapshot import (
     open_snapshot, add_cli_arg as add_snapshot_arg, frozen_inputs_note,
     INPUT_MIN_COVERAGE,
 )
-from services.backtest_stats import (
-    t_stat, t_newey_west, nonoverlap, pit_universe, significance,
-)
-from services.technical import calculate_indicators, analyze_volume_price
+from services.backtest_stats import t_stat, t_newey_west, nonoverlap, significance
+from services.technical import analyze_volume_price
 from services.histdata import (
     valuation_snapshot, build_eps_timeline, pe_from_timeline,
     margin_snapshot, cache_stats, cached_dates,
 )
+from services.backtest_engine import (
+    ResearchData, MIN_HISTORY, min_len_for, add_research_args, check_research_args, engine_note, official_guard,
+)
 
-MIN_HISTORY = 260
 FWD = [20, 40, 60]              # 約 1／2／3 個月
 ROUND_TRIP_COST = 0.585         # 手續費 0.1425%×2 + 證交稅 0.3%
 
@@ -235,13 +242,16 @@ def _tnw(xs, every, h):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pool", type=int, default=0)      # 0 ＝全部上市
-    ap.add_argument("--stocks", type=int, default=400)   # 每期可投資前 N 檔
+    ap.add_argument("--stocks", type=int, default=400,
+                    help="--universe pit 時每期取當日成交金額前 N 檔（舊設定其實不設上限）")
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--years", type=float, default=3.0)
     ap.add_argument("--topn", type=int, default=10)
     ap.add_argument("--min-turnover", type=float, default=1e7)
+    add_research_args(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
+    check_research_args(ap, args)
 
     print(f"設定: 前{args.stocks}檔 / 每{args.every}交易日換股 / 近{args.years}年 / "
           f"選前{args.topn}名")
@@ -249,17 +259,16 @@ def main():
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    bad = official_guard(snap, forward=args.forward)
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
     print(f"快取（快照裡凍結的副本）: {cache_stats()}\n")
     codes = snap.pool(args.pool)
-    frames = snap.history(codes, period="5y")
-    enriched = {}
-    for c, d in frames.items():
-        if len(d) >= MIN_HISTORY + max(FWD):
-            try:
-                enriched[c] = calculate_indicators(d)
-            except Exception:
-                pass
+    data = ResearchData.load(snap, period="max" if args.start else "5y", pool=args.pool,
+                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
+    enriched, common = data.enriched, data.common
+    official_pe = data.official_pe() if data.pe_source == "twse_daily" else None
     print(f"可用 {len(enriched)} 檔")
 
     # 估值時間軸（用價格快照裡凍結的每月快照；沒有的日期會被跳過而非硬抓）
@@ -274,17 +283,18 @@ def main():
         sub = df.loc[:pd.Timestamp(f"{d[:4]}-{d[4:6]}-{d[6:]}")]
         return float(sub["Close"].iloc[-1]) if len(sub) else None
 
-    eps_tl = build_eps_timeline(val_dates, close_on)
-    print(f"EPS 時間軸涵蓋 {len(eps_tl)} 檔\n")
+    if official_pe is None:
+        eps_tl = build_eps_timeline(val_dates, close_on)
+        print(f"EPS 時間軸涵蓋 {len(eps_tl)} 檔\n")
+    else:
+        eps_tl = {}
+        print("本益比：證交所每日本益比（官方快照）\n")
 
-    common = None
-    for d in enriched.values():
-        common = d.index if common is None else common.union(d.index)
-    common = common.sort_values()
-    start_i = max(MIN_HISTORY, len(common) - int(args.years * 252))
-    end_i = len(common) - max(FWD) - 1
-    rebal = list(range(start_i, end_i, args.every))
-    print(f"換股日 {len(rebal)} 個（{common[start_i].date()} ~ {common[end_i].date()}）\n")
+    rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
+    if not rebal:
+        sys.exit("沒有任何換股日（資料太短，或 --start 太晚）")
+    print(f"換股日 {len(rebal)} 個（{common[rebal[0]].date()} ~ "
+          f"{common[len(common) - max(FWD) - 1].date()}）\n")
 
     # 資券命中率：快照裡凍結的資券日期對不上換股日時，資券類模型等於沒有資料
     # （pct_rank 把缺值全部給 50，純資券模型會在同分裡任意挑）→ 不足門檻就整組不跑。
@@ -319,31 +329,40 @@ def main():
         mgn_tbl = margin_snapshot(ds)          # 讀快照裡凍結的副本，不連網；缺的日期記下來
 
         day = []
-        for code, d in enriched.items():
-            pos = d.index.searchsorted(date, side="right") - 1
-            if pos < MIN_HISTORY or pos >= len(d):
-                continue
-            if abs((d.index[pos] - date).days) > 7:
-                continue
+        if args.universe == "pit":
+            members = [(code, pos) for _to, code, pos in
+                       data.universe(date, args.stocks, args.min_turnover, mode="pit")]
+        else:
+            members = [(code, None) for code in enriched]
+        for code, pos in members:
+            d = enriched[code]
+            if pos is None:
+                # 舊做法：所有「還原收盤 × 20 日均量」達門檻的股票，不設檔數上限（已經下市的不算）
+                if data.gone_on(code, date):
+                    continue
+                pos = d.index.searchsorted(date, side="right") - 1
+                if pos < MIN_HISTORY or pos >= len(d):
+                    continue
+                if abs((d.index[pos] - date).days) > 7:
+                    continue
+                v20 = _safe(d["Vol_MA20"].iloc[pos]) if "Vol_MA20" in d else None
+                if not v20 or float(d["Close"].iloc[pos]) * v20 < args.min_turnover:
+                    continue
             sl = d.iloc[:pos + 1]
             close = float(sl["Close"].iloc[-1])
-            # 流動性下限：太冷門的股票買不進去，回測選到也沒意義
-            v20 = _safe(sl["Vol_MA20"].iloc[-1]) if "Vol_MA20" in sl else None
-            if not v20 or close * v20 < args.min_turnover:
+            if not close:
                 continue
-            fwd, ok = {}, True
-            for h in FWD:
-                if pos + h >= len(d):
-                    ok = False
-                    break
-                a = close
-                b = float(d["Close"].iloc[pos + h])
-                fwd[h] = (b / a - 1) * 100 if a else None
-                if fwd[h] is None:
-                    ok = False
-            if not ok:
+            # 舊做法（--forward legacy）：該股自己的第 h 列，未來不足 h 列就剔除（用到未來資訊）
+            fwd = data.forward_returns({"stock_id": code, "_pos": pos, "_close": close}, di, FWD,
+                                       execution=args.execution,
+                                       calendar="own" if args.forward == "legacy" else "market")
+            if fwd is None:
                 continue
-            pe = pe_from_timeline(eps_tl, code, ds, close)
+            if official_pe is not None:
+                v = float(official_pe[code].iloc[pos])
+                pe = v if v == v else None
+            else:
+                pe = pe_from_timeline(eps_tl, code, ds, close)
             try:
                 f = raw_factors(sl, mgn_tbl.get(code), pe)
             except Exception:
@@ -487,6 +506,9 @@ def main():
 
     out = {
         "data_snapshot": snap.describe(),
+        "engine": engine_note(args),
+        "start": args.start,
+        "pe_source": data.pe_source,
         "every": args.every,
         "frozen_inputs_missing": frozen_inputs_note(),
         "inputs_coverage": {"mgn_dates": round(mgn_grid_cov, 3)},

@@ -43,6 +43,7 @@ from services.scoring import BUY_BAR
 from services.backtest_engine import (
     ResearchData, score_grid, benchmark as engine_benchmark, simulate as engine_simulate,
     max_drawdown, LEGACY, EXECUTIONS, UNIVERSES, MISSINGS, REWEIGHTS, MARKS, min_len_for,
+    official_guard,
     SELL_COST, BUY_COST, ROUND_TRIP_COST,
 )
 
@@ -95,6 +96,9 @@ def main():
     # 價格、上市清單、產業分類一律來自凍結的價格快照（services/price_snapshot），
     # 不再即時下載 —— 同一份快照重跑，結果逐位元相同。
     snap = open_snapshot(args.snapshot)
+    bad = official_guard(snap, missing=args.missing)
+    if bad:
+        sys.exit("❌ " + bad)
     print(f"價格快照 {snap.id}（資料截止 {snap.asof.date()}）")
     data = ResearchData.load(snap, period="5y", pool=args.pool,
                              min_len=min_len_for(args.universe, MIN_HISTORY + 60))

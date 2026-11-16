@@ -17,9 +17,10 @@ strategy_comparison 與 portfolio_sim 各寫一套迴圈，同一件事（股票
   4. **股票池用還原價排成交金額**：還原價的過去值會被之後才發的股利往下調，
      高股息股在發息前就被擠出前 N 名 —— 也是前視。
 
-這裡把它們都做成選項。**舊設定逐位元重現既有腳本**（研究腳本的 CLI 預設暫時仍是舊設定，
-第 5、6 步重算證據檔時才換），引擎函式的預設則是新設定。
-⚠️ 相位例外：引擎一次只跑一個相位（`grid(phase=)` 預設 0），呼叫端要自己把 0 ~ every−1 都跑過。
+這裡把它們都做成選項。**舊設定逐位元重現既有腳本**。引擎函式的預設是新設定；研究腳本的命令列預設
+在第 5 步也換成新設定（`add_research_args`），只有 portfolio_sim 到第 6 步才換。
+⚠️ 相位例外：引擎一次只跑一個相位（`grid(phase=)` 預設 0），呼叫端要自己把 0 ~ every−1 都跑過，
+或用 every=1（每個交易日都是進場點，等於所有相位一起算）。
 
 ## 元件
 
@@ -59,6 +60,12 @@ missing="drop" 是舊做法的一部分，只能配 execution="close"、reweight
     （那份錢分給其他買得到的，都買不到就留現金）。所以用不到停牌之後才知道的價格。
   · 持有期報酬（forward_returns，次日成交）：每個觀測各自獨立，出場或進場遇到停牌就順延到之後
     第一個有成交的交易日（只能抱到能賣為止），之後再也沒有成交才用最後收盤。
+
+下市（證交所官方快照才有；Yahoo 快照只有仍掛牌的公司）：
+  · 終止上市日之後再也沒有 K 棒的持股，在下一個換股點以**最後收盤**出清（`ResearchData.liquidated`），
+    不管出場規則是什麼；已下市的股票不能買。持有期報酬本來就用最後收盤出場。
+    最後收盤當作出清價：併購下市大致是這個價，下市後一文不值的公司則偏樂觀。
+  · 官方資料的零成交量就是沒有成交，沒有 Yahoo 那種整批漏掉的日子，所以不套資料缺口日的規則。
 """
 
 import math
@@ -121,6 +128,89 @@ def check_modes(execution="next_open", missing="own", mark="daily", reweight=Non
                          "mark='grid'；要換其他設定，先把 missing 換成 'own'")
 
 
+def add_research_args(ap):
+    """
+    持有期報酬類研究腳本共用的引擎選項（strategy_comparison、trend_score_buckets、
+    score_threshold_analysis、factor_model_research、backtest_research）。
+    第 5 步起預設是**新設定**（pit／next_open／market）。要重現第 5 步以前的結果，加
+    --universe legacy --execution close --forward legacy，並指定當時的 Yahoo 快照（--snapshot 20261022-1737）：
+    舊設定配官方快照會被 `official_guard` 擋下（它會把持有期間下市的股票事先剔除）。
+    strategy_comparison 與 trend_score_buckets 的期間預設也改了（全部歷史、每天進場），
+    重現時另加 --years 5 --every 5（strategy_comparison）／--years 3 --every 5（trend_score_buckets）。
+    """
+    ap.add_argument("--universe", choices=UNIVERSES, default=REALISTIC["universe"],
+                    help="股票池：pit＝未還原收盤 × 20 日均量排名、排除停牌（預設）；"
+                         "legacy＝還原收盤（舊；過去的值會被之後的股利調低）")
+    ap.add_argument("--execution", choices=EXECUTIONS, default=REALISTIC["execution"],
+                    help="成交時點：next_open＝次日開盤（預設）、next_close＝次日收盤、close＝訊號日收盤（舊）")
+    ap.add_argument("--forward", choices=("legacy", "market"), default=REALISTIC["calendar"],
+                    help="持有期報酬：market＝大盤日曆第 h 天、不看未來（預設；收盤成交時停牌沿用最後價；"
+                         "次日成交時順延到之後第一個有成交的交易日；下市就用最後收盤）；legacy＝該股自己的"
+                         "第 h 列，而且未來 h 列不存在的股票不放進當天的排名（舊；用到未來資訊）")
+    ap.add_argument("--start", default=None,
+                    help="第一個換股日不早於這一天（YYYY-MM-DD）；有給就讀完整歷史、不看 --years")
+    ap.add_argument("--phase", type=int, default=0,
+                    help="換股起始日相位（0 ~ every−1）。只跑一個相位等於只抽一條路徑")
+
+
+def check_research_args(ap, args):
+    """`add_research_args` 的組合檢查（要有 --every）。"""
+    if args.forward == "legacy" and args.execution != "close":
+        ap.error("--forward legacy 只支援 --execution close（舊做法）；其他成交時點請用 --forward market")
+    if not 0 <= args.phase < args.every:
+        ap.error(f"--phase 要在 0 ~ {args.every - 1}（--every {args.every}）")
+
+
+def official_guard(snap, forward=None, missing=None):
+    """
+    官方快照含已下市的公司，兩個舊做法會把它們悄悄丟掉、等於把生存者偏誤帶回來：
+      · forward="legacy"：持有期報酬要求「未來 h 列都存在」，持有期間下市的股票被事先剔除；
+      · missing="drop"：持倉模擬只用下一期仍在股票池裡的價格，下市那段報酬直接丟掉。
+    遇到這兩種組合就停下來（回傳錯誤訊息；沒問題回 None）。
+    """
+    if not getattr(snap, "official", False):
+        return None
+    if forward == "legacy":
+        return (f"{snap.id} 是官方快照（含已下市公司），--forward legacy 會把持有期間下市的股票"
+                "事先剔除。請加 --forward market（並搭配 --execution next_open 或 next_close）")
+    if missing == "drop":
+        return (f"{snap.id} 是官方快照（含已下市公司），--missing drop 會丟掉下市那段報酬。"
+                "請加 --missing own")
+    return None
+
+
+def engine_note(args):
+    """寫進研究輸出的引擎設定。"""
+    return {"universe": args.universe, "execution": args.execution, "forward": args.forward,
+            "phase": args.phase}
+
+
+def survivorship_free(snap, loaded):
+    """
+    這次的樣本有沒有生存者偏誤：官方快照、而且實際載入的股票裡有已下市的公司才算沒有。
+    官方快照的代號清單把已下市的排在最後，`--pool N` 開小了就一檔都不會載入 —— 那還是只有存活公司。
+    """
+    if not getattr(snap, "official", False):
+        return False
+    return bool(set(loaded) & set(snap.delisted("listed")))
+
+
+def survivorship_note(snap, yahoo_text, loaded=None):
+    """
+    輸出 caveats 的生存者偏誤說明。官方快照：看實際載入了幾檔已下市的公司（loaded＝這次載入的代號）；
+    Yahoo 快照沿用各腳本原本的那句（舊設定的輸出才會逐位元相同）。
+    """
+    if getattr(snap, "official", False):
+        gone = set(snap.delisted("listed"))
+        n = len(gone & set(loaded)) if loaded is not None else len(gone)
+        if n == 0:
+            return ("股票池只載入了快照建立時仍在上市的公司（--pool 開得比仍掛牌的公司數少），"
+                    "期間內已下市者不在樣本中，數字偏樂觀")
+        return (f"股票池含期間內已下市的公司（證交所官方行情，這次載入 {n} 檔在資料截止日前下市；"
+                "持有期間下市就用最後收盤出場）—— 沒有生存者偏誤")
+    return yahoo_text
+
+
 def pct_n(close, n):
     """近 n 日報酬（%）：C[-1]/C[-n-1] − 1。資料不足回 None（與 strategy_comparison 舊的 _pct 相同）。"""
     if len(close) <= n:
@@ -160,6 +250,9 @@ class ResearchData:
         self._eps = None
         self._val_dates = None
         self._close_wide = None
+        self._delisted = None
+        self._official_pe = None
+        self._frozen_industries = None
 
     @classmethod
     def from_frames(cls, frames, snap=None, min_len=MIN_HISTORY + 1, min_history=MIN_HISTORY,
@@ -189,17 +282,25 @@ class ResearchData:
                                period=period)
 
     # ── 換股日與股票池 ──────────────────────────────────────────────────────
-    def grid(self, years, every, fwd_max=0, phase=0):
+    def grid(self, years, every, fwd_max=0, phase=0, start=None):
         """
         換股日（common 的索引）：range(max(MIN_HISTORY, n − years×252) + phase, n − fwd_max − 1, every)。
+        start（日期）有給時改從那一天開始，years 不用；兩個都沒給（years=None）就用全部歷史。
         phase＝換股起始日相位（0 ~ every−1）。只跑一個相位等於只抽一條路徑，
-        實測錯開一兩天就能讓 5 日換股的年化超額差十個百分點以上 —— 要跑全部相位再看分布。
+        實測錯開一兩天就能讓 5 日換股的年化超額差十個百分點以上 —— 要跑全部相位再看分布；
+        every=1（每個交易日都當進場點）就等於把所有相位一起算。
         """
         every, phase = int(every), int(phase)
         if every < 1 or not 0 <= phase < every:
             raise ValueError(f"phase 要在 0 ~ every−1（every={every}），收到 {phase}")
         n = len(self.common)
-        start_i = max(self.min_history, n - int(years * 252)) + phase
+        if start is not None:
+            first = int(self.common.searchsorted(pd.Timestamp(start)))
+            start_i = max(self.min_history, first) + phase
+        elif years is None:                     # 全部歷史：第一個滿 MIN_HISTORY 列的日子起
+            start_i = self.min_history + phase
+        else:
+            start_i = max(self.min_history, n - int(years * 252)) + phase
         end_i = n - int(fwd_max) - 1
         return list(range(start_i, end_i, every))
 
@@ -225,13 +326,23 @@ class ResearchData:
         當日股票池 —— `backtest_stats.pit_universe`，[(成交金額, 代號, 列號), ...]。
         mode="pit"：成交金額用未還原收盤，當天停牌（成交量 0）的股票不算；
         "legacy"：用還原收盤（舊做法，過去的值會被之後的股利調低），停牌的也算。
+        兩種都不收**當天已經下市**的股票（官方快照才有下市日；pit_universe 的「最後一根在 7 天內」
+        會讓剛下市的股票多留幾天，而之後再也買不到）。
         """
         if mode not in UNIVERSES:
             raise ValueError(f"universe 只能是 {UNIVERSES}，收到 {mode!r}")
         pit = mode == "pit"
-        return pit_universe(self.enriched, date, self.min_history, min_turnover, top_n,
+        dl = self.delisted
+        pool = self.enriched if not dl else {c: d for c, d in self.enriched.items()
+                                              if not (c in dl and dl[c] <= date)}
+        return pit_universe(pool, date, self.min_history, min_turnover, top_n,
                             price=self.raw_close() if pit else None, skip_halted=pit,
                             gap_days=self.gap_days if pit else None)
+
+    def gone_on(self, code, date):
+        """這檔在 date 當天（含）以前已經下市（官方快照才有下市日；Yahoo 快照一律 False）。"""
+        dl = self.delisted.get(code)
+        return dl is not None and dl <= date
 
     # ── 非價格資料（延遲載入）──────────────────────────────────────────────
     def close_on(self, code, ds):
@@ -256,11 +367,48 @@ class ResearchData:
             self._eps = build_eps_timeline(self.val_dates, self.close_on)
         return self._eps
 
-    def industry_map(self):
+    @property
+    def pe_source(self):
+        """本益比的來源：官方快照用證交所每日本益比，其他用 EPS 時間軸（估值快照反推）。"""
+        return "twse_daily" if getattr(self.snap, "official", False) else "eps_timeline"
+
+    def official_pe(self):
+        """{code: 證交所每日本益比}（與 enriched 同一批列；官方快照才有）。"""
+        if self._official_pe is None:
+            pe = {}
+            if self.pe_source == "twse_daily":
+                pe = self.snap.official_pe(list(self.enriched), period=self.period, market=self.market)
+                for c, d in self.enriched.items():
+                    if c not in pe or not pe[c].index.equals(d.index):
+                        raise ValueError(f"{c} 的官方本益比與價格的日期對不上")
+            self._official_pe = pe
+        return self._official_pe
+
+    def industry_map(self, date=None):
+        """
+        產業分類。有快照時依日期取（2007-07-02 拆分類以前用當年的總類，見 `Snapshot.industry_map`），
+        沒有快照（合成資料、App）就是目前凍結或即時的那份。
+        """
         if self.snap is not None:
-            return self.snap.industry_map()
+            try:
+                return self.snap.industry_map(date)
+            except TypeError:              # 測試用的假快照沒有 date 參數
+                return self.snap.industry_map()
         from services.sector import industry_map
         return industry_map()
+
+    def _use_industries(self, date):
+        """
+        把當天該用的分類凍結成全域那份（`sector.freeze_industry_map`），策略的族群排名
+        （`strategies.prepare_ctx` → `sector.analyse_sectors`）讀的就是它。只在分類真的換了才重凍結。
+        """
+        if self.snap is None:
+            return
+        imap = self.industry_map(date)
+        if imap is not self._frozen_industries:
+            from services.sector import freeze_industry_map
+            freeze_industry_map(imap)
+            self._frozen_industries = imap
 
     # ── 當日訊號 ────────────────────────────────────────────────────────────
     def rows(self, date, cand, potential=False, pe=False, limitup=False, require_future=0):
@@ -270,6 +418,8 @@ class ResearchData:
         每個 row 有 stock_id、trend_score、above_ma120、mom250、mom60、total_score，
         以及引擎用的 `_pos`（該股自己的列號）與 `_close`（當日收盤）。
         potential／pe／limitup 為 True 時才算那些欄位（潛力分最花時間）。
+        pe=True 的本益比：官方快照用證交所當天公布的本益比（與 App 讀的官方本益比是同一個數字，
+        虧損是空值）；Yahoo 快照退回 EPS 時間軸（估值快照反推，2022-09 以前沒有）。見 `pe_source`。
 
         ⚠️ require_future＝N 時，未來 N 列不存在的股票不放進當天的排名 —— 這是**舊做法**，
            用到了未來資訊（之後停牌、下市的股票會被事先剔除，百分位的分母也跟著變）。
@@ -278,7 +428,9 @@ class ResearchData:
         from services.potential import calculate_potential_score
         from services.histdata import pe_from_timeline
         ds = date.strftime("%Y%m%d")
-        eps = self.eps_timeline if pe else None
+        self._use_industries(date)          # 2007-07-02 以前用當年的總類（族群排名與同業本益比都看它）
+        official = self.official_pe() if pe and self.pe_source == "twse_daily" else None
+        eps = self.eps_timeline if pe and official is None else None
         out, facts = [], []
         for _to, code, pos in cand:
             d = self.enriched[code]
@@ -293,8 +445,15 @@ class ResearchData:
                         sl, {}, {}, 50, {"positive": [], "negative": []}, None)
                 except Exception:
                     continue
+            if not pe:
+                pe_ratio = None
+            elif official is not None:
+                v = float(official[code].iloc[pos])
+                pe_ratio = v if v == v else None
+            else:
+                pe_ratio = pe_from_timeline(eps, code, ds, close)
             row = {"stock_id": code, "_pos": pos, "_close": close,
-                   "pe_ratio": pe_from_timeline(eps, code, ds, close) if pe else None,
+                   "pe_ratio": pe_ratio,
                    "potential": pot, "is_limit_up": False, "max_streak": 0}
             if limitup:
                 lu = limit_up_at(d, pos)
@@ -319,7 +478,7 @@ class ResearchData:
             # 相對同業的本益比 —— 同一天的 point-in-time 本益比算同業中位數
             # （與 App 同一個實作 `sector.pe_medians`）
             from services.sector import pe_medians, rel_pe_pct
-            imap = self.industry_map()
+            imap = self.industry_map(date)
             med = pe_medians({r["stock_id"]: r["pe_ratio"] for r in out})
             for r in out:
                 ind = (imap.get(r["stock_id"]) or {}).get("name")
@@ -347,6 +506,8 @@ class ResearchData:
         沒有快照（合成資料）才用手上這幾檔。
         門檻是經驗值：3% 以下、但也有二十多檔零量的日子（例如 2024-03-18、03-25、03-26）仍當成停牌。
         """
+        if self._gap is None and getattr(self.snap, "official", False):
+            self._gap = frozenset()          # 官方資料：零量就是沒有成交，沒有資料缺口
         if self._gap is None:
             counts = None
             if self.snap is not None and hasattr(self.snap, "zero_volume_counts"):
@@ -363,6 +524,28 @@ class ResearchData:
                 self._gap = frozenset(counts.index[(share >= GAP_DAY_SHARE)
                                                    & (counts["zero"] >= GAP_DAY_MIN)])
         return self._gap
+
+    @property
+    def delisted(self):
+        """{代號: 終止上市日}。只有官方快照有；Yahoo 快照與合成資料是空的。"""
+        if self._delisted is None:
+            dl = {}
+            if self.snap is not None and hasattr(self.snap, "delisted"):
+                dl = {c: pd.Timestamp(d) for c, d in self.snap.delisted(self.market).items()}
+            self._delisted = dl
+        return self._delisted
+
+    def liquidated(self, code, j):
+        """
+        大盤日曆第 j 天時這檔已經下市（終止上市日 ≤ 那天）而且之後再也沒有 K 棒：
+        持有者以最後收盤出清。只用在「賣」—— 已下市的股票不能買（`mark_at` 照樣回不能交易）。
+        """
+        dl = self.delisted.get(code)
+        if dl is None:
+            return False
+        date = self.common[j]
+        d = self.enriched.get(code)
+        return date >= dl and (d is None or d.empty or d.index[-1] < date)
 
     def halted(self, code, pos):
         """該股第 pos 列是不是停牌：成交量 0，而且那天不是資料缺口日。"""
@@ -417,6 +600,10 @@ class ResearchData:
             return (float(d["Close"].iloc[pos]), idx[pos]) if pos >= 0 else (None, None)
         if execution not in EXECUTIONS:
             raise ValueError(f"execution 只能是 {EXECUTIONS}，收到 {execution!r}")
+        if date < idx[0]:
+            # 那天這檔還沒有任何 K 棒（還沒上市；0050 這類基準的序列比股票晚開始）：沒有價格可成交，
+            # 不能順延到第一根 K 棒 —— 那會讓進場與出場都落在同一根，報酬變成假的 0%
+            return None, None
         pos = idx.searchsorted(date, side="right")
         # Yahoo 把停牌日補成量為 0 的平盤 K 棒：那幾天其實買賣不到（資料缺口日除外）
         while pos < len(d) and self.halted(code, pos):
@@ -556,6 +743,17 @@ class _Prices:
             return True
         return self._mark(k, code)[1]
 
+    def liquidated(self, k, code):
+        """第 k 個網格點這檔已下市、要以最後收盤出清（舊做法 missing="drop" 不處理）。"""
+        if self.missing == "drop":
+            return False
+        j = self.grid[k] if self.execution == "close" else self.grid[k] + 1
+        return self.data.liquidated(code, j)
+
+    def sellable(self, k, code):
+        """能賣：當天能成交，或已下市（以最後收盤出清）。"""
+        return self.tradable(k, code) or self.liquidated(k, code)
+
 
 def _period_return(codes, k, px, weights=None):
     """
@@ -629,11 +827,13 @@ def benchmark(data, grid, book, execution="next_open", missing="own", mark="dail
             continue
         uni = book[k]["universe"] or []
         if not halts:
+            # 收盤成交一律當作能交易，但已下市的（之後再也沒有 K 棒）不能買 —— 股票池本來就不會給，這裡再擋一次
+            uni = [c for c in uni if not px.liquidated(k, c)]
             r, _ = _period_return(uni, k, px)
             path = _daily_path(data, px, k, uni, None) if mark == "daily" else []
         else:
-            fixed = {c: w for c, w in weights.items() if not px.tradable(k, c)}
-            buy = [c for c in uni if c not in fixed and px.tradable(k, c)]
+            fixed = {c: w for c, w in weights.items() if not px.sellable(k, c)}
+            buy = [c for c in uni if c not in fixed and px.tradable(k, c) and not px.liquidated(k, c)]
             rem = 1.0 - sum(fixed.values())
             weights = dict(fixed)
             if buy:
@@ -698,8 +898,10 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
         eq_start = eq
         if k >= offset and (k - offset) % step == 0 and book[k]["picks"]:
             top = book[k]["picks"]
-            # 換股日隔天停牌（或沒有 K 棒）的持股：賣不掉、也調不了權重，只能繼續抱著
-            frozen = [c for c in held if halts and not px.tradable(k, c)]
+            # 換股日隔天停牌（或沒有 K 棒）的持股：賣不掉、也調不了權重，只能繼續抱著；
+            # 已下市的不管出場規則一律以最後收盤出清
+            frozen = [c for c in held if halts and not px.sellable(k, c)]
+            gone = {c for c in held if px.liquidated(k, c)}
             expired = set()
             if exit_mode == "rank":
                 keep = [c for c in held if c in top]
@@ -717,10 +919,10 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
                         keep.append(c)
             else:
                 keep = []
-            keep = keep + [c for c in frozen if c not in keep]
+            keep = [c for c in keep if c not in gone] + [c for c in frozen if c not in keep]
             # 到期的這一期不補回來，否則等於原地換手只付稅；隔天停牌買不到的這次也不買
             fill = [c for c in top if c not in keep and c not in expired
-                    and (not halts or px.tradable(k, c))]
+                    and (not halts or px.tradable(k, c)) and not px.liquidated(k, c)]
             new_set = keep + fill[:max(0, topn - len(keep))]
             sold = [c for c in held if c not in new_set]
             bought = [c for c in new_set if c not in held]

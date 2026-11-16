@@ -121,9 +121,28 @@ def available():
                   and (p / "manifest.json").exists())
 
 
+def default_snapshot_id(ids=None):
+    """
+    沒指定時用哪一份：**有證交所官方快照就用資料截止日最新的官方快照**，沒有才用最新的一份。
+    官方快照含已下市公司；只按 id 排序的話，之後重建一份 Yahoo 快照就會悄悄變成預設，
+    研究結果又回到只有存活公司的樣本；按截止日排，之後建一份 --asof 很早的官方快照也不會變成預設。
+    """
+    ids = available() if ids is None else ids
+    official = []
+    for i in ids:
+        mf = SNAP_ROOT / i / "manifest.json"
+        if mf.exists():
+            m = json.loads(mf.read_text(encoding="utf-8"))
+            if m.get("source_kind") == "twse":
+                official.append((m.get("asof") or "", i))
+    if official:
+        return max(official)[1]           # 資料截止日最新的那份；同一天就取最後建的
+    return ids[-1] if ids else None
+
+
 def open_snapshot(snapshot_id=None, activate=True):
     """
-    開啟一份快照（預設最新的一份）。
+    開啟一份快照（預設：最新的官方快照，沒有官方快照才用最新的一份，見 `default_snapshot_id`）。
 
     activate=True 會把產業分類與 `.histcache`（估值、資券）都換成快照裡的版本，
     研究腳本執行期間就不會再即時下載任何東西。
@@ -133,7 +152,7 @@ def open_snapshot(snapshot_id=None, activate=True):
         raise SnapshotMissing(
             "找不到價格快照。研究腳本不再即時下載資料，請先建立一份：\n"
             "    python3 build_price_snapshot.py")
-    sid = snapshot_id or ids[-1]
+    sid = snapshot_id or default_snapshot_id(ids)
     if sid not in ids:
         raise SnapshotMissing(f"沒有 {sid} 這份價格快照；現有：{', '.join(ids)}")
     snap = Snapshot(SNAP_ROOT / sid)
@@ -156,7 +175,7 @@ def add_cli_arg(parser):
     """研究腳本共用的 `--snapshot` 參數。"""
     parser.add_argument(
         "--snapshot", default=None,
-        help="價格快照 id（.pricesnap/ 底下的資料夾名；預設用最新的一份）")
+        help="價格快照 id（.pricesnap/ 底下的資料夾名；預設用最新的證交所官方快照，沒有才用最新的一份）")
 
 
 def _period_start(ref_date, period):
@@ -231,6 +250,7 @@ class Snapshot:
         self.asof = pd.Timestamp(self.manifest["asof"])
         self._bench = None
         self._industry = None
+        self._industry_pre = None
 
     def markets(self):
         return list(self.manifest["markets"])
@@ -299,6 +319,32 @@ class Snapshot:
                 got[str(code)] = raw
         return got
 
+    def official_pe(self, codes, period="5y", market="listed", min_rows=MIN_ROWS):
+        """
+        {code: 證交所每日本益比 Series}，與 `history()` 同一批代號、同一批列（索引相同）。
+        只有官方快照有（每日收盤行情的「本益比」欄，與 BWIBBU 逐筆相同）；虧損或沒有成交是 nan。
+        Yahoo 快照回空 dict —— 呼叫端退回 EPS 時間軸。
+        """
+        if not self.official:
+            return {}
+        self._market(market)
+        want = sorted({str(c) for c in codes})
+        if not want:
+            return {}
+        filters = [("code", "in", want)]
+        start = _period_start(self.built_date, period)
+        if start is not None:
+            filters.append(("date", ">=", start))
+        t = pd.read_parquet(self.path / f"prices_{market}.parquet", filters=filters)
+        got = {}
+        for code, g in t.groupby("code", sort=True):
+            d = _to_yf_frame(g)
+            if len(d) >= min_rows and d["Close"].notna().sum() >= min_rows:
+                pe = g.set_index("date")["pe"].astype(float)
+                pe.index = pd.DatetimeIndex(pe.index)
+                got[str(code)] = pe.where(pe > 0).reindex(d.index)
+        return got
+
     def zero_volume_counts(self, period="5y", market="listed"):
         """
         每個交易日：快照裡**全部**代號中有 K 棒的檔數（has）與其中成交量為 0 的檔數（zero）。
@@ -338,12 +384,33 @@ class Snapshot:
             g = g[g["date"] >= start]
         return _to_yf_frame(g)
 
-    def industry_map(self):
-        """建立當日的產業分類 {stock_id: {'code', 'name'}}。"""
+    def industry_map(self, date=None):
+        """
+        產業分類 {stock_id: {'code', 'name'}}。date 有給、而且早於 2007-07-02 證交所拆分類那天時，
+        回傳拆分以前的分類：21～22 併回 07 化學生技醫療、24～31 併回 13 電子工業（`PRE_SPLIT_PARENT`）。
+        那時候只有這些總類，族群動能與同業本益比用當年存在的分類算才是 point-in-time；
+        用現在的細分類會讓「其他電子」在 2005～2006 年有一半成員是之後下市的公司（用未來資訊分組）。
+        """
         if self._industry is None:
             self._industry = json.loads(
                 (self.path / "industry.json").read_text(encoding="utf-8"))
-        return self._industry
+        if date is None or pd.Timestamp(date) >= pd.Timestamp(INDUSTRY_SPLIT_DATE):
+            return self._industry
+        if self._industry_pre is None:
+            self._industry_pre = {c: ({"code": PRE_SPLIT_PARENT[v["code"]],
+                                       "name": PRE_SPLIT_NAMES[PRE_SPLIT_PARENT[v["code"]]]}
+                                      if v.get("code") in PRE_SPLIT_PARENT else v)
+                                  for c, v in self._industry.items()}
+        return self._industry_pre
+
+    @property
+    def official(self):
+        """證交所官方行情建的快照（含已下市公司；零成交量就是沒有成交，沒有 Yahoo 的資料缺口）。"""
+        return self.manifest.get("source_kind") == "twse"
+
+    def delisted(self, market="listed"):
+        """{code: 'YYYY-MM-DD'} 終止上市日期。只有官方快照有；Yahoo 快照只有仍掛牌的公司，回空 dict。"""
+        return dict(self._market(market).get("delisted") or {})
 
     def listing_dates(self, market="listed"):
         """{code: 'YYYY-MM-DD'} 建立當日官方清單上的上市（上櫃）日期；抓不到時是空 dict。"""
@@ -362,6 +429,7 @@ class Snapshot:
         m = self.manifest
         return {
             "id": self.id,
+            "source_kind": m.get("source_kind", "yahoo"),
             "built_at": m["built_at"],
             "asof": m["asof"],
             "content_sha256": m.get("content_sha256"),
@@ -825,6 +893,345 @@ def _build_into(tmp, out_dir, sid, now, markets, chunk, allow_missing,
     (tmp / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
                                        encoding="utf-8")
     tmp.rename(out_dir)
+    log(f"完成：{out_dir}（資料截止 {manifest['asof']}）")
+    return Snapshot(out_dir)
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 建立：證交所官方資料（含期間內已下市的公司）
+# ════════════════════════════════════════════════════════════════════════
+
+OFFICIAL_ETFS = {"0050.TW": "0050", "006208.TW": "006208"}
+
+# 證交所 2007-07-02 拆分類：13 電子工業 → 24~31，07 化學生技醫療 → 21～22，油電燃氣（23）從其他（20）分出。
+# 那天以前的研究日期用拆分前的總類（Snapshot.industry_map(date)）。
+# ⚠️ 2007 年以後的新分類（33 農業科技、35～38 數位雲端／運動休閒／居家生活／其他）仍是用現在的分類回套，
+#    沒有逐年的歷史分類可用；那些分類人數少，對族群動能影響有限。
+INDUSTRY_SPLIT_DATE = "2007-07-02"
+PRE_SPLIT_PARENT = {"21": "07", "22": "07", "23": "20",
+                    **{f"{i:02d}": "13" for i in range(24, 32)}}
+PRE_SPLIT_NAMES = {"07": "化學生技醫療", "13": "電子工業", "20": "其他"}
+
+# 產業別抽樣查不到的已下市公司：用上市代號的前兩碼（當年依產業別編的）對到現行產業別代碼。
+# 證交所「按產業別查行情」查舊日期時套的是**現在**的分類，早就從公司資料裡消失的下市公司一律查不到
+# （2005 年的半導體類就已經有 2330，但半導體類 2007-07 才設立）。電子類一律歸「其他電子」：
+# 當年只有「電子工業」一個總類，細分類是之後才有的。
+CODE_PREFIX_INDUSTRY = {
+    "11": "01", "12": "02", "13": "03", "14": "04", "15": "05", "16": "06", "17": "21", "18": "08",
+    "19": "09", "20": "10", "21": "11", "22": "12", "25": "14", "26": "15", "27": "16", "28": "17",
+    "29": "18", "91": "91", "99": "20",
+    **{p: "31" for p in ("23", "24", "30", "31", "32", "33", "34", "35", "36", "37", "38", "49",
+                         "52", "53", "54", "60", "61", "62", "80", "81", "82")},
+}
+
+
+def latest_yahoo_snapshot():
+    """最新一份 Yahoo 快照的 id（官方快照沿用它的產業分類與上市日期）。"""
+    for sid in reversed(available()):
+        if not Snapshot(SNAP_ROOT / sid).official:
+            return sid
+    raise SnapshotMissing("找不到 Yahoo 價格快照；先跑 python3 build_price_snapshot.py")
+
+
+def build_official(asof=None, template=None, cache=None, skip_margin=False, histcache=None,
+                   margin_years=0.0, log=print):
+    """
+    用證交所官方行情（`services.twse_history` 的快取，先跑 fetch_twse_history.py）建一份快照，回傳 `Snapshot`。
+
+    格式與 Yahoo 快照相同（研究腳本加 --snapshot <id> 就能讀），差別：
+      · 只有上市；含 2004-02-11 以後下市的公司，manifest 的 `delisted` 有終止上市日。
+        下市前的停止買賣期間、截止日當時仍在停牌的，都是量為 0 的平盤 K 棒；
+      · 價格是證交所的原始成交價，還原權值用證交所的參考價（`twse_history.adjust`）；
+        成交量是官方成交股數，另有成交金額（value）與證交所每日本益比（pe）兩欄；
+      · bench：^TWII 是證交所的加權指數收盤（開高低＝收盤）；0050、006208 是官方行情＋配息與分割；
+      · 產業分類沿用 template（一份 Yahoo 快照）的版本；已下市公司的產業別取自 `twse_history` 的
+        產業別抽樣，查不到的列在 manifest。上市日期也沿用 template。
+      · histcache（估值、資券）：和 Yahoo 快照一樣，先把**這份快照自己**的研究網格要用的資券日期抓齊
+        （`RESEARCH_GRIDS`；5 年視窗錨在建立日，換股日和 Yahoo 快照的不一定相同），再複製 `.histcache/`。
+    asof：資料截止日（含），預設是快取裡最後一個有行情的交易日；截止日以前缺任何一天、月份或公司行動檔
+    只可信到一半（月中抓的，見 `twse_history.incomplete_for`）、或減資表還有截止日以前的佔位列，就不建。
+    cache：`twse_history` 的快取位置（預設 .twsecache/）。skip_margin：不預抓資券（離線或測試）。
+    histcache：要複製的 histcache 資料夾（預設專案的 .histcache/；測試用）。
+    margin_years：除了研究網格，再把截止日前 N 年每個交易日的資券抓進來（同 build 的 --with-margin）。
+    ⚠️ 期間視窗（period="5y" 等）錨在**截止日的隔天**（manifest 的 built_date），不是建立那天：
+       同一份資料不管哪天建，網格與內容雜湊都相同；建立時間另記在 built_at。
+    """
+    import re
+    from services import twse_history as th
+    cache = Path(cache) if cache else th.CACHE
+
+    template = template or latest_yahoo_snapshot()
+    tpl = Snapshot(SNAP_ROOT / template)
+    if tpl.official:
+        raise ValueError(f"template 要是 Yahoo 快照，{template} 是官方快照")
+    now = _dt.datetime.now(_TAIPEI)
+    sid = now.strftime("%Y%m%d-%H%M") + "-twse"
+    out_dir = SNAP_ROOT / sid
+    if out_dir.exists():
+        raise FileExistsError(f"{out_dir} 已存在（同一分鐘內重建？）；稍候再試")
+
+    if asof:
+        end = _dt.date.fromisoformat(str(asof))
+    else:                                  # 預設：快取裡最後一個有行情的交易日
+        newest = sorted((Path(cache) / "daily").glob("*/*.json.gz"))
+        if not newest:
+            raise RuntimeError("快取裡沒有任何逐日行情；先跑 fetch_twse_history.py")
+        end = _dt.date.fromisoformat(newest[-1].name[:4] + "-" + newest[-1].name[4:6] + "-" + newest[-1].name[6:8])
+    days, missing_months = th.trading_days(th.FIRST_DAY, end, cache)
+    if missing_months:
+        raise RuntimeError(f"交易日曆缺 {len(missing_months)} 個月：{missing_months[:6]}；先跑 fetch_twse_history.py")
+    incomplete = th.incomplete_for(end, cache)
+    if incomplete:
+        raise RuntimeError(f"{end} 以前有 {len(incomplete)} 個月份／公司行動檔只可信到一半（期間還沒結束就抓的）："
+                           f"{incomplete[:5]}…；先跑 fetch_twse_history.py --end {end}")
+    days = [d for d in days if d <= end]
+    absent = [d for d in days if not th.daily_path(d, cache).exists()]
+    if absent:
+        raise RuntimeError(f"{end} 以前有 {len(absent)} 個交易日的行情還沒抓到（{absent[:5]}…）；"
+                           f"先跑 fetch_twse_history.py --end {end}")
+
+    log(f"① 解析 {len(days)} 個交易日的官方行情（{days[0]} ~ {end}）")
+    want = re.compile(r"[1-9]\d{3}|" + "|".join(OFFICIAL_ETFS.values()))
+    quotes, _ = th.load_quotes(th.FIRST_DAY, end, cache, code_re=want, log=log)
+    is_stock = quotes["code"].astype(str).str.fullmatch(th.STOCK_CODE.pattern)
+    stocks, etfs = quotes[is_stock.to_numpy()], quotes[~is_stock.to_numpy()]
+    calendar = pd.DatetimeIndex([pd.Timestamp(d) for d in days])
+    asof_ts = calendar[-1]
+
+    log("② 公司行動與下市清單")
+    actions = th.load_actions(cache)
+    pend = th.pending_actions(actions)
+    pend = pend[pend["date"] <= asof_ts]
+    if len(pend):
+        raise RuntimeError(f"減資表有 {len(pend)} 筆截止日以前的案子還沒有價格（佔位列）：{pend.to_dict('records')[:5]}；"
+                           f"先跑 fetch_twse_history.py 更新")
+    actions = actions[actions["date"] <= asof_ts].copy()
+    dl_path = th.delisted_path(cache)
+    dl_rows = th.read_json(dl_path)["rows"] if dl_path.exists() else []
+    if not dl_rows:
+        raise RuntimeError("沒有終止上市清單；先跑 fetch_twse_history.py")
+    stocks = stocks.assign(code=stocks["code"].astype(str))
+
+    def traded_span():
+        return stocks[stocks["close"].notna()].groupby("code")["date"].agg(["min", "max"])
+
+    traded = traded_span()
+    delisted, reused, split = {}, {}, {}
+    for r in dl_rows:
+        c, d = r["code"], pd.Timestamp(r["date"])
+        if c not in traded.index or d > asof_ts:
+            continue
+        if traded.loc[c, "max"] >= d:
+            # 下市日之後還有成交：代號被另一家公司重新使用。兩家都在資料裡就拆開 ——
+            # 舊公司改名「代號-終止上市日」並記為下市，新公司沿用代號（與 Yahoo、產業分類對得上）。
+            # 否則兩家會接成同一條序列，中間補十幾年的平盤（2432：2008 下市、2023 另一家掛牌）。
+            reused[c] = r["date"]
+            if traded.loc[c, "min"] < d:
+                old = f"{c}-{d:%Y%m%d}"
+                stocks.loc[(stocks["code"] == c) & (stocks["date"] < d), "code"] = old
+                actions.loc[(actions["code"] == c) & (actions["date"] < d), "code"] = old
+                delisted[old] = r["date"]
+                split[old] = c
+            continue
+        if traded.loc[c, "min"] < d:
+            delisted[c] = r["date"]
+    if split:
+        traded = traded_span()
+    until = {}
+    for c in traded.index:
+        if c in delisted:
+            before = calendar[calendar < pd.Timestamp(delisted[c])]
+            until[c] = before[-1]
+        else:
+            until[c] = asof_ts
+
+    log("③ 還原權值、找沒有紀錄的跳動")
+    long, applied, jumps = th.adjust(stocks, actions, calendar, until=until)
+    etf_long, etf_applied, etf_jumps = th.adjust(etfs, actions, calendar,
+                                                 until={c: asof_ts for c in OFFICIAL_ETFS.values()})
+    log(f"   {long['code'].nunique()} 檔、{len(long):,} 列；套用公司行動 {len(applied)} 筆，"
+        f"其中沒有官方紀錄、用跳動估計的 {len(jumps)} 筆；下市 {len(delisted)} 檔")
+
+    # ── 指數：證交所加權指數收盤 ───────────────────────────────────────────
+    idx_rows = []
+    for ym in th.months(th.FIRST_DAY, end):
+        rec = th.read_json(th.month_path(ym, cache))
+        f = rec.get("fields") or []
+        ci, vi = f.index("發行量加權股價指數"), f.index("成交股數")
+        for row in rec.get("data") or []:
+            d = pd.Timestamp(th.roc_date(row[0]))
+            if d <= asof_ts:
+                v = th._num(row[ci])
+                idx_rows.append({"symbol": "^TWII", "date": d, "open": v, "high": v, "low": v,
+                                 "close": v, "adj_close": v, "volume": th._num(row[vi])})
+    bench = pd.DataFrame(idx_rows)
+    for sym, code in OFFICIAL_ETFS.items():
+        e = etf_long[etf_long["code"] == code]
+        if e.empty:
+            raise RuntimeError(f"官方行情裡沒有 {code}")
+        bench = pd.concat([bench, e.drop(columns=["code", "value", "pe"]).assign(symbol=sym)],
+                          ignore_index=True)
+    bench = bench[["symbol", "date", "open", "high", "low", "close", "adj_close", "volume"]]
+
+    # ── 代號清單：截止日仍掛牌的依最近 20 日成交金額，已下市的依下市前 20 日，接在後面 ──
+    long = long.sort_values(["code", "date"]).reset_index(drop=True)
+    long["code"] = long["code"].astype(str)
+    last20 = long[long["volume"] > 0].groupby("code").tail(20).groupby("code")["value"].mean()
+    listed_now = sorted((c for c in last20.index if c not in delisted), key=lambda c: -last20[c])
+    gone = sorted((c for c in last20.index if c in delisted), key=lambda c: -last20[c])
+    ranked = listed_now + gone
+    names = (stocks.assign(code=stocks["code"].astype(str), name=stocks["name"].astype(str))
+             .sort_values("date").groupby("code")["name"].last().to_dict())
+
+    # 產業別：仍掛牌的沿用 template；已下市的用證交所產業別抽樣裡最後一次的分類。
+    # 2007-07 以前就下市的只有舊總類（13 電子工業、07 化學生技醫療），歸進同一家族的「其他」類 ——
+    # 不能讓它們自成一個族群：那個族群的成員全是「日後會下市的公司」，是用未來資訊決定的。
+    imap = dict(tpl.industry_map())
+    names_by_code = {v["code"]: v["name"] for v in imap.values() if v.get("code")}
+    ind_hist = th.industry_history(cache, names=names_by_code)
+    for old, c in split.items():                 # 拆出來的舊公司：用它下市以前的分類
+        meta = th.industry_history(cache, names=names_by_code,
+                                   before=pd.Timestamp(delisted[old]).date()).get(c)
+        if meta:
+            ind_hist[old] = meta
+        else:
+            ind_hist.pop(old, None)
+    old_to_new = {"13": "31", "07": "21"}
+    no_industry, remapped, by_prefix = [], {}, {}
+    for c in ranked:
+        if c in imap:
+            continue
+        if c not in ind_hist:
+            code_ = CODE_PREFIX_INDUSTRY.get(c[:2]) if c in delisted else None
+            if code_ and code_ in names_by_code:
+                imap[c] = {"code": code_, "name": names_by_code[code_]}
+                by_prefix[c] = code_
+            else:
+                no_industry.append(c)
+            continue
+        meta = dict(ind_hist[c])
+        if meta["code"] in old_to_new:
+            new_code = old_to_new[meta["code"]]
+            remapped[c] = f"{meta['code']}→{new_code}"
+            meta = {"code": new_code, "name": names_by_code.get(new_code, new_code)}
+        imap[c] = meta
+
+    tmp = SNAP_ROOT / f".{sid}.{os.getpid()}.partial"
+    (tmp / "histcache").mkdir(parents=True)
+    try:
+        log("④ 寫檔")
+        long.to_parquet(tmp / "prices_listed.parquet", index=False, compression="zstd")
+        bench.to_parquet(tmp / "bench.parquet", index=False, compression="zstd")
+        (tmp / "industry.json").write_text(json.dumps(imap, ensure_ascii=False, sort_keys=True),
+                                           encoding="utf-8")
+        from services.histdata import CACHE_DIR
+        anchor = (asof_ts + pd.Timedelta(days=1)).date()      # 期間視窗錨在截止日的隔天，不是建立那天
+        common = grid_calendar(long, anchor)
+        if skip_margin:
+            margin = {"skipped": True}
+        else:
+            days_m = set()
+            for _label, years, every in RESEARCH_GRIDS:
+                days_m.update(d.strftime("%Y%m%d") for d in grid_dates(common, years, every))
+            if margin_years and margin_years > 0:
+                start_m = asof_ts - pd.DateOffset(days=int(round(365.25 * margin_years)))
+                days_m.update(d.strftime("%Y%m%d") for d in common if d >= start_m)
+            log(f"⑤ 資券：研究網格{'＋近 %g 年每個交易日' % margin_years if margin_years else ''}")
+            margin = _prefetch_margin(sorted(days_m), log)
+            margin["years_all_days"] = margin_years or 0
+        # 只複製頂層的 *.json：histdata 與 fin_history 寫、讀的都只有這些
+        for f in sorted(Path(histcache or CACHE_DIR).glob("*.json")):
+            shutil.copy2(f, tmp / "histcache" / f.name)
+        g = long.groupby("code")["date"]
+        first, last = g.min(), g.max()
+        tpl_listing = tpl.listing_dates("listed")
+        listing = {c: tpl_listing.get(c) or (first[c].date().isoformat()
+                                              if first[c] > pd.Timestamp(th.FIRST_DAY) else None)
+                   for c in ranked}
+        lag = last[last < asof_ts]
+        by_kind = applied["kinds"].value_counts().to_dict() if len(applied) else {}
+        manifest = {
+            "schema": SCHEMA_VERSION,
+            "id": sid,
+            "built_at": now.isoformat(timespec="seconds"),
+            "built_date": anchor.isoformat(),
+            "built_date_note": "期間視窗（period）的錨點＝資料截止日的隔天，與建立時間無關；建立時間見 built_at",
+            "cutoff": f"資料截止 {asof_ts.date().isoformat()}（含）",
+            "packages": _packages(),
+            "source": ("證交所 MI_INDEX（每日收盤行情）、FMTQIK（市場成交資訊）、TWT49U（除權息）、"
+                       "TWTAUU（減資）、TWTB8U（變更面額）、TWTCAU（ETF 分割）、終止上市公司清單"),
+            "source_kind": "twse",
+            "template": {"id": tpl.id, "content_sha256": tpl.manifest.get("content_sha256"),
+                         "uses": "產業分類、上市日期"},
+            "asof": asof_ts.date().isoformat(),
+            "markets": {"listed": {
+                "codes_ranked": ranked,
+                "n_requested": len(ranked),
+                "n_with_data": len(ranked),
+                "missing": [],
+                "missing_errors": {},
+                "only_after_cutoff": [],
+                "rows": int(len(long)),
+                "first_last": {c: [first[c].date().isoformat(), last[c].date().isoformat()]
+                               for c in ranked},
+                "listing_date": {c: v for c, v in listing.items() if v},
+                "delisted": delisted,
+                "code_reused_after_delisting": reused,
+                "code_split": {"note": "代號被重新使用：舊公司改名，新公司沿用代號", "renamed": split},
+                "names": {c: names.get(c) for c in ranked},
+                "calendar_extra_days": {"note": "官方交易日曆，沒有補值的假交易日", "n": 0, "dates": []},
+                "behind_asof": {"note": "最後一筆早於資料截止日的代號（已下市）", "n": int(len(lag)),
+                                "codes": {c: d.date().isoformat() for c, d in list(lag.items())[:300]}},
+                "adjustments": {
+                    "by_kind": {str(k): int(v) for k, v in by_kind.items()},
+                    "estimated": [{"code": r.code, "date": r.date.date().isoformat(),
+                                   "prev_date": r.prev_date.date().isoformat(),
+                                   "prev_close": r.prev_close, "open": r.open, "gap": round(r.gap, 6),
+                                   "halt_days": r.halt_days, "quoted_days": r.quoted_days, "sign": r.sign,
+                                   "method": r.method}
+                                  for r in jumps.itertuples()] if len(jumps) else [],
+                    "estimated_by_method": (jumps["method"].value_counts().to_dict() if len(jumps) else {}),
+                },
+                "industry_missing": no_industry,
+                "industry_missing_delisted": [c for c in no_industry if c in delisted],
+            }},
+            "bench": {s_: [bench.loc[bench["symbol"] == s_, "date"].min().date().isoformat(),
+                           bench.loc[bench["symbol"] == s_, "date"].max().date().isoformat()]
+                      for s_ in BENCH_SYMBOLS},
+            "bench_adjustments": {"applied": len(etf_applied), "estimated": len(etf_jumps)},
+            "margin_prefetch": margin,
+            "industry": {"n": len(imap), "from": tpl.id,
+                         "delisted_from_history": sum(1 for c in delisted if c in ind_hist),
+                         "old_category_remapped": remapped, "by_code_prefix": by_prefix,
+                         "missing": len(no_industry)},
+        }
+        manifest["bench_behind_asof"] = [s_ for s_, (_a, b) in manifest["bench"].items()
+                                         if pd.Timestamp(b) < asof_ts]
+        kinds = {}
+        for f in sorted((tmp / "histcache").glob("*.json")):
+            kinds.setdefault(f.stem.split("_", 1)[0], []).append(f.stem.split("_", 1)[-1])
+        manifest["histcache"] = {k: {"n": len(v), "first": min(v), "last": max(v)}
+                                 for k, v in kinds.items()}
+        have = {k: set(v) for k, v in kinds.items()}
+        cov = []
+        for label, years, every in RESEARCH_GRIDS:
+            ds = [d.strftime("%Y%m%d") for d in grid_dates(common, years, every)]
+            cov.append({"grid": label, "years": years, "every": every, "dates": len(ds),
+                        "mgn_hits": sum(1 for d in ds if d in have.get("mgn", ())),
+                        "val_hits": sum(1 for d in ds if d in have.get("val", ()))})
+        manifest["research_grid_coverage"] = cov
+        files = {}
+        for f in sorted(tmp.rglob("*")):
+            if f.is_file():
+                files[f.relative_to(tmp).as_posix()] = {"sha256": _sha256(f), "size": f.stat().st_size}
+        manifest["files"] = files
+        manifest["content_sha256"] = _content_hash(manifest)
+        (tmp / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                                           encoding="utf-8")
+        tmp.rename(out_dir)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     log(f"完成：{out_dir}（資料截止 {manifest['asof']}）")
     return Snapshot(out_dir)
 
