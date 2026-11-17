@@ -370,8 +370,8 @@ def exit_rules() -> dict:
     各種出場規則的實測結果 —— {mode: {label, excess_annual_pct,
     max_drawdown_pct, median_holding_days, avg_turnover, cost_pct}}。
 
-    ⚠️ **固定天數出場是唯一會賠錢的那一種**（滿 60 日就賣：年化超額 −7.3%），
-       所以畫面上不要給「建議出場日期」，要給**出場條件**。
+    畫面上不給「建議出場日期」、只給**出場條件**：固定天數出場有沒有為負、哪種條件出場較好，
+    一律讀這裡的數字（含所有起始位移的範圍）判斷，不要寫死（`ui.exit_plan`）。
     """
     return load_portfolio_sim().get("by_exit_rule") or {}
 

@@ -513,7 +513,7 @@ def cells_score_thresholds(p, every=None):
 def cells_portfolio_sim(p, exit_every=None):
     """
     持倉模擬的年化超額（沒有檢定）。換股頻率那一欄的間隔就是那一列本身；
-    出場規則固定每 grid×EXIT_STEP 個交易日評估一次（由腳本傳進來，回填舊檔時不知道就留空）。
+    出場規則固定每 EXIT_EVERY 個交易日評估一次（由腳本傳進來，回填舊檔時不知道就留空）。
     """
     out = []
     for k, r in (p.get("by_interval") or {}).items():

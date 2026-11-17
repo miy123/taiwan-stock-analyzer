@@ -3159,8 +3159,8 @@ def _render_smart_card(rank, r, strategy, horizon_key=None):
 </div>""", unsafe_allow_html=True)
 
         # 出場條件 —— 使用者要「排序的同時也建議出場」。
-        # 給的是**條件**不是日期：實測「滿 60 個交易日就賣」是唯一年化超額
-        # 為負的規則（見 portfolio_sim.py 的出場規則比較）。
+        # 給的是**條件**不是日期；各規則孰優孰劣一律由 portfolio_sim.json 的數字判斷
+        # （所有起始位移的範圍重疊就不分高下），見 ui.exit_plan。
         _xp = exit_plan(r.get("trend_score"), rank=rank)
         if _xp:
             st.caption(_xp)

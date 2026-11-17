@@ -250,6 +250,7 @@ class ResearchData:
         self._eps = None
         self._val_dates = None
         self._close_wide = None
+        self._close_np = None
         self._delisted = None
         self._official_pe = None
         self._frozen_industries = None
@@ -626,6 +627,16 @@ class ResearchData:
                                 .reindex(self.common).ffill())
         return self._close_wide
 
+    def close_matrix(self):
+        """
+        `close_wide` 的 numpy 陣列與 {代號: 欄位}。逐日記淨值每一段都要切一次，用 pandas 依代號選欄
+        太慢（每天評分、上百條基準路徑時佔掉三成時間）；值完全相同。
+        """
+        if self._close_np is None:
+            cw = self.close_wide()
+            self._close_np = (cw.to_numpy(dtype=float), {c: i for i, c in enumerate(cw.columns)})
+        return self._close_np
+
     def forward_returns(self, row, di, horizons, execution="next_open", calendar="market"):
         """
         持有 h 日的報酬（%），{h: 報酬}；算不出來回 None。
@@ -755,6 +766,25 @@ class _Prices:
         return self.tradable(k, code) or self.liquidated(k, code)
 
 
+def grid_prices(data, grid, book, execution="next_open", missing="own"):
+    """
+    網格點價格的快取（`_Prices`）。同一組 grid／book／成交時點／缺價規則跑很多條路徑時
+    （portfolio_sim 每天評分、每條起始位移各跑一次策略與基準），傳給 `simulate`／`benchmark` 的
+    `prices` 共用，查過的價就不再查 —— 結果不變，只是不重算。
+    """
+    check_modes(execution, missing, mark="grid")      # 只檢查成交時點與缺價規則的組合
+    return _Prices(data, grid, book, execution, missing)
+
+
+def _prices_for(data, grid, book, execution, missing, prices):
+    if prices is None:
+        return _Prices(data, grid, book, execution, missing)
+    if (prices.data is not data or prices.grid is not grid or prices.book is not book
+            or prices.execution != execution or prices.missing != missing):
+        raise ValueError("prices 是別的網格、名單或成交設定的價格快取，不能共用")
+    return prices
+
+
 def _period_return(codes, k, px, weights=None):
     """
     k → k+1 這段持有 codes 的報酬。
@@ -795,13 +825,13 @@ def _daily_path(data, px, k, codes, weights, cash=0.0):
     hi = min(hi, len(data.common))
     if hi <= lo:
         return []
-    cw = data.close_wide()
-    cols = [c for c in codes if c in cw.columns]
+    arr, col = data.close_matrix()
+    cols = [c for c in codes if c in col]
     if not cols:
         return []
-    block = cw.iloc[lo:hi][cols]
+    block = arr[lo:hi][:, [col[c] for c in cols]]
     p0 = np.array([px.at(k, c) or np.nan for c in cols], dtype=float)
-    rel = block.to_numpy(dtype=float) / p0[None, :]
+    rel = block / p0[None, :]
     rel = np.where(np.isfinite(rel), rel, 1.0)        # 缺價沿用成交價（相對 1）
     if weights is None:
         w = np.full(len(cols), 1.0 / len(cols))
@@ -810,37 +840,50 @@ def _daily_path(data, px, k, codes, weights, cash=0.0):
     return list(rel @ w + cash)
 
 
-def benchmark(data, grid, book, execution="next_open", missing="own", mark="daily"):
+def benchmark(data, grid, book, execution="next_open", missing="own", mark="daily",
+              step=1, offset=0, prices=None):
     """
-    基準：同一批可投資股票等權，每個網格點重設權重、**不收成本**（刻意對策略不利）。
+    基準：同一批可投資股票等權、**不收成本**（刻意對策略不利）。
+      step=1：每個網格點重設成等權（原本的做法）。
+      step>1：跟 `simulate` 一樣只在第 offset、offset+step、… 個網格點換股，持有期間權重漂移，
+              第一次換股前是現金 —— 與某一條策略路徑「同一批換股日」的基準（portfolio_sim 的
+              `--bench path`）。step>1 或 offset>0 只支援 missing="own"（offset>0 一律是第 offset 個
+              網格點以前都拿現金，不論成交時點）。
     次日成交（missing="own"）時，換股日隔天停牌的股票賣不掉也買不到：持有中的留著（權重不動），
     其餘的錢平分給這次買得到的成份股。
+    prices：同一組 grid／book／成交設定的 `grid_prices` 快取（多次呼叫共用，省掉重複查價）。
     回傳 {eq, curve（網格點）, curve_daily, rets（每段報酬）, dates（每段的結束日）}。
     """
     check_modes(execution, missing, mark)
-    px = _Prices(data, grid, book, execution, missing)
+    if step < 1 or offset < 0:
+        raise ValueError(f"step 要 ≥ 1、offset 要 ≥ 0，收到 step={step}、offset={offset}")
+    if (step > 1 or offset > 0) and missing != "own":
+        raise ValueError("step>1（持有期間權重漂移）或 offset>0 只支援 missing='own'")
+    px = _prices_for(data, grid, book, execution, missing, prices)
     halts = missing == "own" and execution != "close"
+    weighted = halts or step > 1 or offset > 0
     eq, curve, curve_d, rets, dates = 1.0, [1.0], [1.0], [], []
     weights, cash = {}, 0.0
     for k in range(len(grid) - 1):
         if book[k] is None or book[k + 1] is None:
             continue
-        uni = book[k]["universe"] or []
-        if not halts:
+        if not weighted:
             # 收盤成交一律當作能交易，但已下市的（之後再也沒有 K 棒）不能買 —— 股票池本來就不會給，這裡再擋一次
-            uni = [c for c in uni if not px.liquidated(k, c)]
+            uni = [c for c in (book[k]["universe"] or []) if not px.liquidated(k, c)]
             r, _ = _period_return(uni, k, px)
             path = _daily_path(data, px, k, uni, None) if mark == "daily" else []
         else:
-            fixed = {c: w for c, w in weights.items() if not px.sellable(k, c)}
-            buy = [c for c in uni if c not in fixed and px.tradable(k, c) and not px.liquidated(k, c)]
-            rem = 1.0 - sum(fixed.values())
-            weights = dict(fixed)
-            if buy:
-                weights.update({c: rem / len(buy) for c in buy})
-                cash = 0.0
-            else:
-                cash = rem
+            if k >= offset and (k - offset) % step == 0:
+                uni = book[k]["universe"] or []
+                fixed = {c: w for c, w in weights.items() if not px.sellable(k, c)}
+                buy = [c for c in uni if c not in fixed and px.tradable(k, c) and not px.liquidated(k, c)]
+                rem = 1.0 - sum(fixed.values())
+                weights = dict(fixed)
+                if buy:
+                    weights.update({c: rem / len(buy) for c in buy})
+                    cash = 0.0
+                else:
+                    cash = rem
             names = list(weights)
             path = _daily_path(data, px, k, names, weights, cash) if mark == "daily" else []
             r, rs = _period_return(names, k, px, weights)
@@ -859,7 +902,7 @@ def benchmark(data, grid, book, execution="next_open", missing="own", mark="dail
 
 def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=None,
              buf_mult=2, topn=10, grid_days=5, buy_bar=BUY_BAR,
-             execution="next_open", missing="own", reweight="drift", mark="daily"):
+             execution="next_open", missing="own", reweight="drift", mark="daily", prices=None):
     """
     跑一條淨值曲線（每 step 個網格點換一次股，從第 offset 個網格點開始）。
 
@@ -873,6 +916,7 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
     次日成交時，換股日隔天停牌（或沒有 K 棒）的股票這次不能交易：要賣的繼續抱著、權重不動，
     要買的這次不買（錢分給其他買得到的，都買不到就留現金）。reweight="free" 仍會把它們的權重免費重設，
     那是 free 本身的近似。
+    prices：同一組 grid／book／成交設定的 `grid_prices` 快取（多條路徑共用，省掉重複查價）。
 
     回傳 {eq, cost, curve, curve_daily, rets（每段淨報酬，已扣成本）, dates, lives,
           turnover, rebalances, open_at_end}。
@@ -884,7 +928,7 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
         raise ValueError(f"exit_mode 只能是 {EXIT_MODES}，收到 {exit_mode!r}")
     if exit_mode == "time" and not hold_days:
         raise ValueError("exit_mode='time' 要給 hold_days")
-    px = _Prices(data, grid, book, execution, missing)
+    px = _prices_for(data, grid, book, execution, missing, prices)
     halts = missing == "own" and execution != "close"
     held, eq, cost_sum = [], 1.0, 0.0
     weights, cash = {}, 0.0

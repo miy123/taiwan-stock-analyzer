@@ -39,7 +39,7 @@ from services import backtest_engine as be                        # noqa: E402
 from services.backtest_engine import (                             # noqa: E402
     ResearchData, score_grid, simulate, benchmark, perf_summary, max_drawdown,
     LEGACY, SELL_COST, BUY_COST, MIN_HISTORY, min_len_for, GAP_DAY_SHARE, GAP_DAY_MIN, official_guard,
-    survivorship_free, survivorship_note,
+    survivorship_free, survivorship_note, grid_prices,
 )
 from services.sector import freeze_industry_map                    # noqa: E402
 from services.strategies import STRATEGIES                         # noqa: E402
@@ -1198,6 +1198,124 @@ def test_load_threshold():
     loaded = ResearchData.load(_Snap())                           # 預設門檻也要是新的
     assert "9999" in loaded.enriched
     assert loaded.universe(last, 60, 1.0, mode="pit")[0][1] == "9999"
+
+
+def _compound(rets, start, n, k):
+    """每天評分的逐日報酬，第 k 段（從 start 起每 n 個一段）複利成一段。"""
+    return float(np.prod([1 + r for r in rets[start + n * k:start + n * (k + 1)]]) - 1)
+
+
+def test_daily_grid_subsets_equal_coarse_grid_phases():
+    """
+    每天評分（grid=1）再每 5 個網格點換股、從第 o 個開始，必須等於「每 5 天評分、相位 o」的模擬：
+    同一批換股日、同樣的名單，逐日報酬複利成 5 日一段後與 5 日網格的逐段報酬相同、成本與持有天數相同。
+    portfolio_sim 預設 --grid 1 就是靠這點把所有相位一起算（也省下重算 5 次評分）。
+    基準也一樣：每天評分、step=5／offset=o 的基準（只在換股日重設等權、期間漂移）等於 5 日網格、
+    每個網格點重設等權的基準 —— portfolio_sim 的 --bench path 就是這個。
+    """
+    frames = synth_frames(n_stocks=60, n_days=420, seed=29)
+    freeze_synthetic_industries(frames)
+    data = ResearchData.from_frames(frames)
+    sdef = next(x for x in STRATEGIES if x["key"] == "trend")
+    ctx = {"buy_bar": 58, "horizon_key": None, "trend_bar": 50}
+    g1_all = data.grid(99, 1, fwd_max=0)
+    book1_all = score_grid(data, g1_all, sdef, ctx, topn=5, stocks=50, min_turnover=1.0)
+    assert all(book1_all), "合成資料每個網格點都要有名單，逐日報酬才對得上網格點"
+    kw = dict(execution="next_open", missing="own")
+    for phase in (0, 3):
+        g5 = data.grid(99, 5, fwd_max=0, phase=phase)
+        book5 = score_grid(data, g5, sdef, ctx, topn=5, stocks=50, min_turnover=1.0)
+        n5 = len(g5) - 1
+        # 每天的網格截到 5 日網格的最後一點：再往後的幾天會多一次換股，兩邊就不是同一組換股日了
+        cut = phase + 5 * n5 + 1
+        g1, book1 = g1_all[:cut], book1_all[:cut]
+        assert g1[phase::5] == g5
+        px1 = grid_prices(data, g1, book1, "next_open", "own")
+        for mode, ekw in (("rank", {}), ("bar", {}), ("time", {"hold_days": 20})):
+            a = simulate(data, g1, book1, step=5, offset=phase, exit_mode=mode, topn=5, grid_days=1,
+                         reweight="drift", mark="daily", prices=px1, **kw, **ekw)
+            b = simulate(data, g5, book5, step=1, offset=0, exit_mode=mode, topn=5, grid_days=5,
+                         reweight="drift", mark="daily", **kw, **ekw)
+            assert len(a["rets"]) == phase + 5 * n5 and all(r == 0 for r in a["rets"][:phase]), \
+                "第一次換股前是現金"
+            same([_compound(a["rets"], phase, 5, k) for k in range(n5)], b["rets"],
+                 f"phase {phase} {mode} rets", tol=1e-10)
+            close_to(a["eq"], b["eq"], eps=1e-10, what=f"phase {phase} {mode} eq")
+            close_to(a["cost"], b["cost"], eps=1e-12, what=f"phase {phase} {mode} cost")
+            close_to(a["turnover"], b["turnover"], eps=1e-12, what=f"phase {phase} {mode} turnover")
+            assert (a["lives"], a["rebalances"], a["open_at_end"]) == \
+                (b["lives"], b["rebalances"], b["open_at_end"]), (phase, mode)
+        ba = benchmark(data, g1, book1, mark="daily", step=5, offset=phase, prices=px1, **kw)
+        bb = benchmark(data, g5, book5, mark="daily", **kw)
+        assert all(r == 0 for r in ba["rets"][:phase]), "基準第一次換股前也是現金"
+        same([_compound(ba["rets"], phase, 5, k) for k in range(n5)], bb["rets"],
+             f"phase {phase} benchmark rets", tol=1e-10)
+        # 每天重設等權的基準（step=1）是另一個東西：不能拿來跟每 5 天換股的策略比
+        bd = benchmark(data, g1, book1, mark="daily", prices=px1, **kw)
+        assert max(abs(_compound(bd["rets"], phase, 5, k) - r) for k, r in enumerate(bb["rets"])) > 1e-6
+        # 收盤成交也一樣（step>1 要走權重漂移那條路，不能每個網格點都重設）
+        ca = benchmark(data, g1, book1, execution="close", missing="own", mark="grid", step=5, offset=phase)
+        cb = benchmark(data, g5, book5, execution="close", missing="own", mark="grid")
+        same([_compound(ca["rets"], phase, 5, k) for k in range(n5)], cb["rets"],
+             f"phase {phase} close benchmark rets", tol=1e-10)
+
+
+def test_benchmark_step_rules():
+    """基準的 step／offset 與共用價格快取：不合法的組合報錯，共用快取結果不變。"""
+    frames = synth_frames(n_stocks=60, n_days=400, seed=37)
+    freeze_synthetic_industries(frames)
+    data = ResearchData.from_frames(frames)
+    g = data.grid(99, 5, fwd_max=0)
+    book = score_grid(data, g, TREND, {"buy_bar": 58, "horizon_key": None, "trend_bar": 50},
+                      topn=5, stocks=50, min_turnover=1.0)
+    for bad in ({"step": 0}, {"offset": -1}):
+        try:
+            benchmark(data, g, book, **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{bad} 應該報錯")
+    try:
+        benchmark(data, g, book, execution="close", missing="drop", mark="grid", step=2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing='drop' 不支援 step>1")
+    # step=1 就是原本每個網格點重設等權的基準，offset 0 與共用快取都不改變結果
+    px = grid_prices(data, g, book, "next_open", "own")
+    a = benchmark(data, g, book)
+    b = benchmark(data, g, book, step=1, offset=0, prices=px)
+    same(a, b, "step=1 with shared prices")
+    # 收盤成交也能 step>1（權重漂移，每個換股日重設等權）；換股日之間沒有重設
+    c = benchmark(data, g, book, execution="close", missing="own", mark="grid", step=3, offset=1)
+    assert c["rets"][0] == 0 and len(c["rets"]) == len(g) - 1
+    # offset>0 不論成交時點、不論 step，第 offset 個網格點以前都是現金
+    for ex in ("close", "next_open"):
+        d = benchmark(data, g, book, execution=ex, missing="own", mark="grid", step=1, offset=2)
+        assert d["rets"][:2] == [0.0, 0.0] and d["rets"][2] != 0, ex
+    try:
+        benchmark(data, g, book, execution="close", missing="drop", mark="grid", offset=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing='drop' 不支援 offset>0")
+    # 共用快取：網格、名單或成交設定不同就拒絕
+    for kw in ({"execution": "next_close"}, {"execution": "close"}):
+        try:
+            benchmark(data, g, book, prices=px, **kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"prices 與 {kw} 不同組，應該報錯")
+    try:
+        simulate(data, list(g), book, prices=px)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("prices 是別的網格，應該報錯")
+    s1 = simulate(data, g, book, step=2, offset=1, topn=5, prices=px)
+    s2 = simulate(data, g, book, step=2, offset=1, topn=5)
+    same(s1, s2, "simulate with shared prices")
 
 
 def test_grid_start_date():
