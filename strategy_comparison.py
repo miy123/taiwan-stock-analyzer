@@ -32,7 +32,8 @@ Yahoo 快照用月度 EPS 快照 × 當日股價；**同業中位數也用同一
 
 重現第 5 步以前的結果（舊設定、Yahoo 快照、近 5 年、每 5 日）：
     python3 strategy_comparison.py --snapshot 20261022-1737 --years 5 --every 5 \
-        --universe legacy --execution close --forward legacy
+        --universe legacy --execution close --forward legacy --eps-timeline legacy
+（--eps-timeline legacy 是第 7 步加的：Yahoo 快照的本益比走 EPS 時間軸，舊結果用的是修正前的那一版。）
 舊設定有兩處用到未來資訊（股票池用還原收盤排成交金額；「未來 60 列不存在的股票不放進當天排名」），
 訊號日收盤其實買不到，而且 Yahoo 快照只有仍掛牌的公司（生存者偏誤）。（見 services/backtest_engine）
 """
@@ -50,6 +51,7 @@ from services.price_snapshot import (
 )
 from services.backtest_engine import (
     ResearchData, min_len_for, add_research_args, check_research_args, engine_note, official_guard, survivorship_note,
+    add_eps_arg, eps_note, ledger_drop,
     survivorship_free,
 )
 from services.scoring import BUY_BAR
@@ -93,6 +95,7 @@ def main():
     ap.add_argument("--min-turnover", type=float, default=1e7)
     # 引擎選項（services/backtest_engine.add_research_args）：第 5 步起預設是新設定
     add_research_args(ap)
+    add_eps_arg(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
     check_research_args(ap, args)
@@ -112,7 +115,8 @@ def main():
     # 不再在這裡自己寫一份迴圈 —— 同一套程式也給 portfolio_sim 用。
     period = "max" if (args.start or args.years is None) else "5y"
     data = ResearchData.load(snap, period=period, pool=args.pool,
-                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
+                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)),
+                             eps_mode=args.eps_timeline)
     codes = snap.pool(args.pool)
     print(f"可用 {len(data.enriched)} 檔")
 
@@ -123,7 +127,8 @@ def main():
     if data.pe_source == "twse_daily":
         print("本益比：證交所每日本益比（官方快照）\n")
     else:
-        print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {len(data.eps_timeline)} 檔\n")
+        print(f"估值快照 {len(val_dates)} 個日期，EPS 涵蓋 {data.eps_codes()} 檔"
+              f"（EPS 時間軸 {data.eps_mode}）\n")
 
     common = data.common
     rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
@@ -484,6 +489,7 @@ def main():
                    "forward": args.forward, "phase": args.phase},
         "frozen_inputs_missing": frozen_inputs_note(),
         "pe_source": data.pe_source,
+        **eps_note(data),
         "survivorship_free": survivorship_free(snap, data.enriched),
         "eps_timeline_last": val_dates[-1] if val_dates else None,
         "generated_periods": len(dates_used),
@@ -534,7 +540,7 @@ def main():
     # 試驗紀錄簿：這次看過的每一格都記下來（多重檢定的分母，見 services/trial_ledger）
     ledger.record_quietly("strategy_comparison.py",
                           ledger.cells_strategy_comparison(payload, walk_forward=False) + wf_cells,
-                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          config=ledger.config_of(args, drop=ledger_drop(data)), argv=sys.argv[1:],
                           snapshot=snap.describe(), outputs=["strategy_comparison.json"])
 
 

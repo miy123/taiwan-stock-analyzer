@@ -68,6 +68,7 @@ missing="drop" 是舊做法的一部分，只能配 execution="close"、reweight
   · 官方資料的零成交量就是沒有成交，沒有 Yahoo 那種整批漏掉的日子，所以不套資料缺口日的規則。
 """
 
+import bisect
 import math
 
 import numpy as np
@@ -89,6 +90,8 @@ MISSINGS = ("drop", "own")
 REWEIGHTS = ("free", "drift")
 MARKS = ("grid", "daily")
 EXIT_MODES = ("rank", "buffer", "bar", "time")
+# 非官方快照的本益比（估值快照反推的 EPS 時間軸）：fixed＝第 7 步修過的；legacy＝之前的做法（重現舊結果用）
+EPS_MODES = ("fixed", "legacy")
 # 資料缺口日：同一天至少這個比例、而且至少這麼多檔股票零成交（見 ResearchData.gap_days）
 GAP_DAY_SHARE = 0.03
 GAP_DAY_MIN = 20
@@ -133,7 +136,8 @@ def add_research_args(ap):
     持有期報酬類研究腳本共用的引擎選項（strategy_comparison、trend_score_buckets、
     score_threshold_analysis、factor_model_research、backtest_research）。
     第 5 步起預設是**新設定**（pit／next_open／market）。要重現第 5 步以前的結果，加
-    --universe legacy --execution close --forward legacy，並指定當時的 Yahoo 快照（--snapshot 20261022-1737）：
+    --universe legacy --execution close --forward legacy，並指定當時的 Yahoo 快照（--snapshot 20261022-1737）；
+    會算本益比的腳本（strategy_comparison、factor_model_research）第 7 步起再加 --eps-timeline legacy：
     舊設定配官方快照會被 `official_guard` 擋下（它會把持有期間下市的股票事先剔除）。
     strategy_comparison 與 trend_score_buckets 的期間預設也改了（全部歷史、每天進場），
     重現時另加 --years 5 --every 5（strategy_comparison）／--years 3 --every 5（trend_score_buckets）。
@@ -151,6 +155,31 @@ def add_research_args(ap):
                     help="第一個換股日不早於這一天（YYYY-MM-DD）；有給就讀完整歷史、不看 --years")
     ap.add_argument("--phase", type=int, default=0,
                     help="換股起始日相位（0 ~ every−1）。只跑一個相位等於只抽一條路徑")
+
+
+def add_eps_arg(ap):
+    """
+    非官方快照的本益比要用哪一版 EPS 時間軸（strategy_comparison、factor_model_research、portfolio_sim；
+    官方快照直接讀證交所每日本益比，這個選項沒有作用）。
+    """
+    ap.add_argument("--eps-timeline", choices=EPS_MODES, default="fixed",
+                    help="非官方快照（Yahoo）的本益比由估值快照反推 EPS：fixed＝虧損不沿用舊的正 EPS、"
+                         "過了下一個財報公告期限就失效、用未還原收盤（預設）；legacy＝第 7 步以前的做法"
+                         "（重現舊結果用）。官方快照直接用證交所每日本益比，這個選項沒有作用")
+
+
+def eps_note(data):
+    """寫進輸出的 EPS 時間軸版本 —— 只有真的用到它（非官方快照）才寫，官方快照的輸出不變。"""
+    return {"eps_timeline": data.eps_mode} if data.pe_source == "eps_timeline" else {}
+
+
+def ledger_drop(data, uses_pe=True):
+    """
+    試驗紀錄簿的設定要拿掉哪些參數（`trial_ledger.config_of(args, drop=…)`）：快照一律拿掉；
+    `--eps-timeline` 沒有作用時（官方快照、或這次沒算本益比）也拿掉 —— 否則同一個試驗會因為多了一個
+    無作用的參數被算成另一個。
+    """
+    return ("snapshot",) if (uses_pe and data.pe_source == "eps_timeline") else ("snapshot", "eps_timeline")
 
 
 def check_research_args(ap, args):
@@ -235,7 +264,10 @@ class ResearchData:
     """一份研究用資料：各股 DataFrame（含指標）＋聯集日曆。用 `ResearchData.load()` 建。"""
 
     def __init__(self, enriched, snap=None, min_history=MIN_HISTORY, raw_close=None,
-                 period="5y", market="listed"):
+                 period="5y", market="listed", eps_mode="fixed"):
+        if eps_mode not in EPS_MODES:
+            raise ValueError(f"eps_mode 只能是 {EPS_MODES}，收到 {eps_mode!r}")
+        self.eps_mode = eps_mode
         self.enriched = enriched
         self.snap = snap
         self.min_history = min_history
@@ -248,6 +280,7 @@ class ResearchData:
             common = d.index if common is None else common.union(d.index)
         self.common = common.sort_values() if common is not None else pd.DatetimeIndex([])
         self._eps = None
+        self._eps_dates = None
         self._val_dates = None
         self._close_wide = None
         self._close_np = None
@@ -257,11 +290,12 @@ class ResearchData:
 
     @classmethod
     def from_frames(cls, frames, snap=None, min_len=MIN_HISTORY + 1, min_history=MIN_HISTORY,
-                    raw_close=None, period="5y", market="listed"):
+                    raw_close=None, period="5y", market="listed", eps_mode="fixed"):
         """
         {code: OHLCV} → 算指標（與 services.technical 同一個函式），太短或算不出來的略過。
         min_len 預設是新設定（當天滿 260 列就可能進股票池）；重現舊結果用 min_len_for("legacy", …)。
         raw_close：{code: 未還原收盤}（不給就從快照讀；沒有快照就當作沒有還原，直接用 Close）。
+        eps_mode：非官方快照的 EPS 時間軸要用哪一版（`EPS_MODES`；見 `timeline_pe`）。
         """
         enriched = {}
         for c, d in frames.items():
@@ -273,14 +307,14 @@ class ResearchData:
         if raw_close is not None:
             raw_close = {c: raw_close[c] for c in enriched}
         return cls(enriched, snap=snap, min_history=min_history, raw_close=raw_close,
-                   period=period, market=market)
+                   period=period, market=market, eps_mode=eps_mode)
 
     @classmethod
-    def load(cls, snap, period="5y", min_len=MIN_HISTORY + 1, pool=0, codes=None):
+    def load(cls, snap, period="5y", min_len=MIN_HISTORY + 1, pool=0, codes=None, eps_mode="fixed"):
         """從價格快照建立（研究腳本一律走這裡，不要自己下載）。"""
         codes = list(codes) if codes is not None else snap.pool(pool)
         return cls.from_frames(snap.history(codes, period=period), snap=snap, min_len=min_len,
-                               period=period)
+                               period=period, eps_mode=eps_mode)
 
     # ── 換股日與股票池 ──────────────────────────────────────────────────────
     def grid(self, years, every, fwd_max=0, phase=0, start=None):
@@ -347,12 +381,26 @@ class ResearchData:
 
     # ── 非價格資料（延遲載入）──────────────────────────────────────────────
     def close_on(self, code, ds):
-        """某檔在某日（YYYYMMDD）或之前最後一個交易日的收盤 —— 給 EPS 時間軸用。"""
+        """
+        某檔在某日（YYYYMMDD）或之前最後一個交易日的**還原**收盤 —— 第 7 步以前的 EPS 時間軸用它反推
+        （`eps_mode="legacy"`）；新做法用 `raw_close_on`。
+        """
         df = self.enriched.get(code)
         if df is None or df.empty:
             return None
         sub = df.loc[:pd.Timestamp(f"{ds[:4]}-{ds[4:6]}-{ds[6:]}")]
         return float(sub["Close"].iloc[-1]) if len(sub) else None
+
+    def raw_close_on(self, code, ds):
+        """某檔在某日（YYYYMMDD）或之前最後一個交易日的**未還原**收盤 —— EPS 時間軸反推用。"""
+        s = self.raw_close().get(code)
+        if s is None or s.empty:
+            return None
+        i = int(s.index.searchsorted(pd.Timestamp(f"{ds[:4]}-{ds[4:6]}-{ds[6:]}"), side="right")) - 1
+        if i < 0:
+            return None
+        v = float(s.iloc[i])
+        return v if v == v and v > 0 else None
 
     @property
     def val_dates(self):
@@ -363,10 +411,52 @@ class ResearchData:
 
     @property
     def eps_timeline(self):
+        """
+        估值快照反推的 EPS 時間軸（非官方快照的本益比來源）。fixed：用未還原收盤反推、虧損記成沒有 EPS；
+        legacy：用還原收盤反推、虧損跳過（沿用轉虧前的正 EPS）。
+        """
         if self._eps is None:
             from services.histdata import build_eps_timeline
-            self._eps = build_eps_timeline(self.val_dates, self.close_on)
+            if self.eps_mode == "legacy":
+                self._eps = build_eps_timeline(self.val_dates, self.close_on, record_losses=False)
+            else:
+                self._eps = build_eps_timeline(self.val_dates, self.raw_close_on)
         return self._eps
+
+    def eps_codes(self):
+        """EPS 時間軸裡有過正 EPS 的檔數（新做法會為虧損與沒載入的代號記「沒有 EPS」，不能直接數長度）。"""
+        return sum(1 for v in self.eps_timeline.values() if any(e for _d, e in v))
+
+    def timeline_covers(self, ds):
+        """
+        ds（YYYYMMDD）這天 EPS 時間軸有沒有可用的估值快照（只看日期，不看個股）：
+        fixed＝ds 以前最近一份有資料的快照還沒過它之後的第一個財報公告期限；legacy＝ds 以前有任何一份。
+        研究腳本拿它算「換股日有本益比的比例」，不足門檻就不跑純本益比的模型（同資券的做法）。
+        """
+        from services.histdata import eps_valid_through
+        if self._eps_dates is None:
+            self._eps_dates = sorted({d for v in self.eps_timeline.values() for d, _e in v})
+        i = bisect.bisect_right(self._eps_dates, ds) - 1
+        if i < 0:
+            return False
+        return self.eps_mode == "legacy" or ds <= eps_valid_through(self._eps_dates[i])
+
+    def timeline_pe(self, code, pos, ds):
+        """
+        EPS 時間軸在第 pos 列（日期 ds＝YYYYMMDD）的 point-in-time 本益比；算不出來回 None。
+        fixed（預設）：未還原收盤 ÷ EPS，最近一次是虧損或已過下一個財報公告期限就回 None；
+        legacy：還原收盤 ÷ EPS、沒有期限（第 7 步以前）。
+        拿證交所每日本益比當真值量過（2022-09 ~ 2026-10，每天的 pit 股票池）：虧損股被給了本益比的股票日
+        從 79.5% 降到 1.2%，本益比的平均誤差從 16.2% 降到 3.6%（見 CLAUDE.md「🧾 EPS 時間軸修正」）。
+        """
+        from services.histdata import pe_from_timeline
+        if self.eps_mode == "legacy":
+            price = float(self.enriched[code]["Close"].iloc[pos])
+            return pe_from_timeline(self.eps_timeline, code, ds, price, expire=False)
+        price = float(self.raw_close()[code].iloc[pos])
+        if not price > 0:                    # 未還原收盤缺值（NaN）或非正：沒有本益比，不要回 NaN
+            return None
+        return pe_from_timeline(self.eps_timeline, code, ds, price)
 
     @property
     def pe_source(self):
@@ -420,18 +510,17 @@ class ResearchData:
         以及引擎用的 `_pos`（該股自己的列號）與 `_close`（當日收盤）。
         potential／pe／limitup 為 True 時才算那些欄位（潛力分最花時間）。
         pe=True 的本益比：官方快照用證交所當天公布的本益比（與 App 讀的官方本益比是同一個數字，
-        虧損是空值）；Yahoo 快照退回 EPS 時間軸（估值快照反推，2022-09 以前沒有）。見 `pe_source`。
+        虧損是空值）；Yahoo 快照退回 EPS 時間軸（估值快照反推，2022-09 以前沒有；`timeline_pe`）。
+        見 `pe_source`。
 
         ⚠️ require_future＝N 時，未來 N 列不存在的股票不放進當天的排名 —— 這是**舊做法**，
            用到了未來資訊（之後停牌、下市的股票會被事先剔除，百分位的分母也跟著變）。
            只為了重現舊結果而保留；新程式用 0。
         """
         from services.potential import calculate_potential_score
-        from services.histdata import pe_from_timeline
         ds = date.strftime("%Y%m%d")
         self._use_industries(date)          # 2007-07-02 以前用當年的總類（族群排名與同業本益比都看它）
         official = self.official_pe() if pe and self.pe_source == "twse_daily" else None
-        eps = self.eps_timeline if pe and official is None else None
         out, facts = [], []
         for _to, code, pos in cand:
             d = self.enriched[code]
@@ -452,7 +541,7 @@ class ResearchData:
                 v = float(official[code].iloc[pos])
                 pe_ratio = v if v == v else None
             else:
-                pe_ratio = pe_from_timeline(eps, code, ds, close)
+                pe_ratio = self.timeline_pe(code, pos, ds)
             row = {"stock_id": code, "_pos": pos, "_close": close,
                    "pe_ratio": pe_ratio,
                    "potential": pot, "is_limit_up": False, "max_streak": 0}

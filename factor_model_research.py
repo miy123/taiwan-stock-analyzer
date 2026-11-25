@@ -24,7 +24,9 @@ Point-in-time 紀律（避免前視偏誤）：
 資料、換股日與持有期報酬走共用引擎（services/backtest_engine）。第 5 步起預設是新設定：
 股票池 pit（當日未還原成交金額前 --stocks 檔、排除停牌與已下市）、次日開盤成交、大盤日曆持有期，
 快照預設用最新的證交所官方快照（本益比用證交所每日本益比）。重現第 5 步以前的結果：
-    python3 factor_model_research.py --snapshot 20261022-1737 --universe legacy --execution close --forward legacy
+    python3 factor_model_research.py --snapshot 20261022-1737 --universe legacy --execution close --forward legacy \
+        --eps-timeline legacy
+（--eps-timeline legacy 是第 7 步加的：Yahoo 快照的本益比走 EPS 時間軸，舊結果用的是修正前的那一版。）
 舊的股票池（--universe legacy）是每個換股日納入**所有**「還原收盤 × 20 日均量」≥ --min-turnover 的股票
 （--stocks 在舊設定下沒有作用）。
 """
@@ -44,12 +46,10 @@ from services.price_snapshot import (
 )
 from services.backtest_stats import t_stat, t_newey_west, nonoverlap, significance
 from services.technical import analyze_volume_price
-from services.histdata import (
-    valuation_snapshot, build_eps_timeline, pe_from_timeline,
-    margin_snapshot, cache_stats, cached_dates,
-)
+from services.histdata import margin_snapshot, cache_stats, cached_dates
 from services.backtest_engine import (
     ResearchData, MIN_HISTORY, min_len_for, add_research_args, check_research_args, engine_note, official_guard,
+    add_eps_arg, eps_note, ledger_drop,
 )
 
 FWD = [20, 40, 60]              # 約 1／2／3 個月
@@ -249,6 +249,7 @@ def main():
     ap.add_argument("--topn", type=int, default=10)
     ap.add_argument("--min-turnover", type=float, default=1e7)
     add_research_args(ap)
+    add_eps_arg(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
     check_research_args(ap, args)
@@ -266,7 +267,8 @@ def main():
     print(f"快取（快照裡凍結的副本）: {cache_stats()}\n")
     codes = snap.pool(args.pool)
     data = ResearchData.load(snap, period="max" if args.start else "5y", pool=args.pool,
-                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)))
+                             min_len=min_len_for(args.universe, MIN_HISTORY + max(FWD)),
+                             eps_mode=args.eps_timeline)
     enriched, common = data.enriched, data.common
     official_pe = data.official_pe() if data.pe_source == "twse_daily" else None
     print(f"可用 {len(enriched)} 檔")
@@ -276,18 +278,10 @@ def main():
     print(f"估值快照 {len(val_dates)} 個日期"
           f"（{val_dates[0] if val_dates else '無'} ~ {val_dates[-1] if val_dates else '無'}）")
 
-    def close_on(code, d):
-        df = enriched.get(code)
-        if df is None or df.empty:
-            return None
-        sub = df.loc[:pd.Timestamp(f"{d[:4]}-{d[4:6]}-{d[6:]}")]
-        return float(sub["Close"].iloc[-1]) if len(sub) else None
-
+    # EPS 時間軸與它的本益比一律走引擎（`ResearchData.timeline_pe`，與 strategy_comparison 同一套）
     if official_pe is None:
-        eps_tl = build_eps_timeline(val_dates, close_on)
-        print(f"EPS 時間軸涵蓋 {len(eps_tl)} 檔\n")
+        print(f"EPS 時間軸涵蓋 {data.eps_codes()} 檔（{data.eps_mode}）\n")
     else:
-        eps_tl = {}
         print("本益比：證交所每日本益比（官方快照）\n")
 
     rebal = data.grid(args.years, args.every, fwd_max=max(FWD), phase=args.phase, start=args.start)
@@ -311,6 +305,20 @@ def main():
         print(f"⚠️ 資券資料只涵蓋 {mgn_grid_cov:.0%} 的換股日（門檻 {INPUT_MIN_COVERAGE:.0%}），"
               f"以下 {len(_mgn_models)} 個模型不跑：{'、'.join(_mgn_models)}\n"
               "   要補齊：用 python3 build_price_snapshot.py --with-margin 5 重建快照\n")
+    # 本益比也一樣（非官方快照的 EPS 時間軸、第 7 步的新做法）：過了財報公告期限、下一份估值快照以前沒有本益比，
+    # 那幾天 pct_rank 把缺值全部給 50，純本益比模型會在同分裡任意挑 → 涵蓋率不足門檻就整組不跑。
+    # legacy 不擋：舊做法沒有期限，而且要逐位元重現舊結果。官方快照每天都有本益比。
+    pe_grid_cov = None
+    if official_pe is None and data.eps_mode == "fixed":
+        pe_grid_cov = (sum(1 for d in _grid if data.timeline_covers(d)) / len(_grid)) if _grid else 0.0
+        if pe_grid_cov < INPUT_MIN_COVERAGE:
+            _pe_models = [m for m, w in MODELS.items() if "pe_inv" in w]
+            for m in _pe_models:
+                MODELS.pop(m)
+            insufficient["pe"] = {"coverage": round(pe_grid_cov, 3), "models": _pe_models}
+            print(f"⚠️ 本益比（EPS 時間軸）只涵蓋 {pe_grid_cov:.0%} 的換股日（門檻 {INPUT_MIN_COVERAGE:.0%}），"
+                  f"以下 {len(_pe_models)} 個模型不跑：{'、'.join(_pe_models)}\n"
+                  "   （估值快照在月初，過了財報公告期限到下一份快照之間沒有本益比；官方快照沒有這個問題）\n")
 
     # 結果容器
     res = {m: {h: [] for h in FWD} for m in MODELS}
@@ -362,7 +370,7 @@ def main():
                 v = float(official_pe[code].iloc[pos])
                 pe = v if v == v else None
             else:
-                pe = pe_from_timeline(eps_tl, code, ds, close)
+                pe = data.timeline_pe(code, pos, ds)
             try:
                 f = raw_factors(sl, mgn_tbl.get(code), pe)
             except Exception:
@@ -509,9 +517,11 @@ def main():
         "engine": engine_note(args),
         "start": args.start,
         "pe_source": data.pe_source,
+        **eps_note(data),
         "every": args.every,
         "frozen_inputs_missing": frozen_inputs_note(),
-        "inputs_coverage": {"mgn_dates": round(mgn_grid_cov, 3)},
+        "inputs_coverage": {"mgn_dates": round(mgn_grid_cov, 3),
+                            **({"pe_dates": round(pe_grid_cov, 3)} if pe_grid_cov is not None else {})},
         "insufficient_inputs": insufficient,
         "eps_timeline_last": val_dates[-1] if val_dates else None,
         "generated_periods": len(dates_used),
@@ -551,7 +561,7 @@ def main():
     print("\n已存出 factor_model_results.json")
     ledger.record_quietly("factor_model_research.py",
                           ledger.cells_factor_models(out, every=args.every) + extra_cells,
-                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          config=ledger.config_of(args, drop=ledger_drop(data)), argv=sys.argv[1:],
                           snapshot=snap.describe(), outputs=["factor_model_results.json"])
 
 

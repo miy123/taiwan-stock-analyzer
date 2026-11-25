@@ -52,7 +52,7 @@ from services.scoring import BUY_BAR
 from services.backtest_engine import (
     ResearchData, score_grid, benchmark as engine_benchmark, simulate as engine_simulate,
     grid_prices, max_drawdown, REALISTIC, EXECUTIONS, UNIVERSES, MISSINGS, REWEIGHTS, MARKS,
-    min_len_for, official_guard, survivorship_free,
+    min_len_for, official_guard, survivorship_free, add_eps_arg, eps_note, ledger_drop,
     SELL_COST, BUY_COST, ROUND_TRIP_COST,
 )
 
@@ -102,6 +102,7 @@ def main():
                          "都重設等權的基準（舊；--grid 1 時等於每天重設）")
     ap.add_argument("--phase", type=int, default=0,
                     help="網格起始日相位（0 ~ grid−1）。--grid 1 時沒有意義（所有相位都在裡面）")
+    add_eps_arg(ap)
     add_snapshot_arg(ap)
     args = ap.parse_args()
     if args.missing == "drop" and (args.execution != "close" or args.reweight != "free"
@@ -134,7 +135,8 @@ def main():
     # 5 年以內照舊只讀 5 年（逐位元重現舊結果）；更長的期間要讀全部歷史，否則 --years 8 其實只有 3.9 年
     period = "5y" if (args.years is not None and args.years <= 5 and not args.start) else "max"
     data = ResearchData.load(snap, period=period, pool=args.pool,
-                             min_len=min_len_for(args.universe, MIN_HISTORY + 60))
+                             min_len=min_len_for(args.universe, MIN_HISTORY + 60),
+                             eps_mode=args.eps_timeline)
     print(f"可用 {len(data.enriched)} 檔")
     common = data.common
     grid = data.grid(args.years, args.grid, fwd_max=0, phase=args.phase, start=args.start)
@@ -366,6 +368,8 @@ def main():
                    "missing": args.missing, "reweight": args.reweight, "mark": args.mark,
                    "phase": args.phase, "bench": args.bench},
         "survivorship_free": survivorship_free(snap, data.enriched),
+        # 只有算了本益比（趨勢分以外的策略）而且用的是 EPS 時間軸（非官方快照）才寫
+        **(eps_note(data) if rows_kw.get("pe") else {}),
         "strategy": args.strategy, "topn": args.topn,
         "years": round(years, 2), "grid": args.grid, "start": args.start,
         "date_range": [str(common[grid[0]].date()), str(common[grid[-1]].date())],
@@ -388,7 +392,8 @@ def main():
     print(f"\n已存出 {out_path}")
     ledger.record_quietly("portfolio_sim.py",
                           ledger.cells_portfolio_sim(payload, exit_every=EXIT_EVERY),
-                          config=ledger.config_of(args), argv=sys.argv[1:],
+                          config=ledger.config_of(args, drop=ledger_drop(data, bool(rows_kw.get("pe")))),
+                          argv=sys.argv[1:],
                           snapshot=snap.describe(), outputs=[out_path])
 
 

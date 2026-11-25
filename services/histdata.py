@@ -15,8 +15,15 @@ Point-in-time 歷史資料層 —— 回測要「站在當天」只用當天拿�
      這樣 3 年只需要約 12~16 次 API 呼叫，而不是 150 次，限流問題自然消失。
      更重要的是：**它天生沒有前視偏誤**——真實世界的投資人在某一天能用的，
      本來就只有「最近一次公布的 EPS」加上「當天的股價」。
+
+     ⚠️ 第 7 步修了三個地方（拿官方快照的證交所每日本益比當真值量過，見 CLAUDE.md）：
+       · 快照裡本益比空白（虧損）就記「沒有 EPS」，不能沿用轉虧前的正 EPS；
+       · EPS 只用到下一個財報法定公告期限（`eps_valid_through`），過了絕大多數公司都已公布新的一季；
+       · 反推與套用都用**未還原**收盤（證交所的本益比是用當天的實際股價算的）。
+     官方快照不走這裡，直接讀證交所每日本益比（`ResearchData.pe_source`）。
 """
 
+import datetime as dt
 import json
 import time
 from pathlib import Path
@@ -136,15 +143,42 @@ def valuation_snapshot(date_str, retries=4, base_sleep=4.0):
     return None
 
 
-def build_eps_timeline(snapshot_dates, close_on):
+# 財報的法定公告期限（月, 日）：年報 3/31、第一季 5/15、第二季 8/14、第三季 11/14。
+# -KY 公司與金融業比這組晚：證交所每日本益比裡，每年 8/15~9/2 才換成新 EPS 的有 68~79 檔
+# （2023~2025，幾乎全是 -KY 與金融保險），5/16~6/2、11/15~12/2 也有一些（多半是金控）。
+# 估值快照在月初（3 號或之後第一個交易日）時這不成問題：它們 9/2 以前都換完了，月初的快照是新的。
+# ⚠️ 但快照若抓在一般期限與它們之間（例如 8/15），裡面是它們的舊 EPS，卻會被當成有效用到下一個期限。
+REPORT_DEADLINES = ((3, 31), (5, 15), (8, 14), (11, 14))
+
+
+def eps_valid_through(date_str):
+    """
+    在 date_str（YYYYMMDD）的估值快照反推的 EPS，可以用到哪一天（含）：之後的第一個財報法定公告期限。
+    過了那天絕大多數公司都已經公布新的一季，投資人手上的近四季 EPS 已經換掉，我們這個就是過期的
+    （第 7 步拿證交所每日本益比量過：過了期限還沿用的那些股票日，本益比平均差將近三成）。
+    """
+    d = dt.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]))
+    for y in (d.year, d.year + 1):
+        for m, day in REPORT_DEADLINES:
+            x = dt.date(y, m, day)
+            if x > d:
+                return x.strftime("%Y%m%d")
+
+
+def build_eps_timeline(snapshot_dates, close_on, record_losses=True):
     """
     由季度估值快照反推每檔的 EPS 時間軸。
 
-    close_on(code, date_str) -> 當日收盤價（呼叫端從已下載的歷史提供）。
-    回傳 {code: [(date_str, eps), ...]}，日期由舊到新。
+    close_on(code, date_str) -> 當日（或之前最後一個交易日）的**未還原**收盤 —— 證交所的本益比
+    是用當天的實際股價算的；拿還原價反推，EPS 會被之後才發的股利調低。
+    回傳 {code: [(date_str, eps 或 None), ...]}，日期由舊到新。
 
     EPS = 股價 ÷ 本益比。證交所的本益比用的是近四季 EPS，所以反推出來的
     就是「當時市場採用的近四季 EPS」——正是那一天投資人看得到的數字。
+
+    record_losses：快照裡有這檔、本益比卻空白或非正（虧損，或沒有本益比）時記 (date, None)，
+    之後查到它就回 None。False 是第 7 步以前的做法：直接跳過，於是**沿用轉虧前的正 EPS** ——
+    實測虧損股有八成的日子因此被給了一個本益比，而且股價跌了、看起來還特別便宜。
     """
     timeline = {}
     for d in sorted(snapshot_dates):
@@ -154,6 +188,8 @@ def build_eps_timeline(snapshot_dates, close_on):
         for code, v in snap.items():
             pe = v.get("pe")
             if not pe or pe <= 0:
+                if record_losses:
+                    timeline.setdefault(code, []).append((d, None))
                 continue
             px = close_on(code, d)
             if not px:
@@ -162,22 +198,29 @@ def build_eps_timeline(snapshot_dates, close_on):
     return timeline
 
 
-def pe_from_timeline(timeline, code, date_str, price):
+def pe_from_timeline(timeline, code, date_str, price, expire=True):
     """
     某日的本益比 = 當日股價 ÷ **該日之前**最近一次已知 EPS。
 
-    嚴格只看 date_str 以前的快照，避免用到未來才公布的獲利。
+    嚴格只看 date_str 以前的快照，避免用到未來才公布的獲利。最近一次是「沒有 EPS」（虧損）就回 None；
+    expire=True 時，過了那次快照之後的第一個財報公告期限（`eps_valid_through`）也回 None。
+    price 要跟反推時同一種價格（新做法是未還原收盤）。expire=False 是第 7 步以前的做法。
     """
     hist = timeline.get(code)
     if not hist or not price:
         return None
-    eps = None
+    latest = None
     for d, e in hist:
         if d <= date_str:
-            eps = e
+            latest = (d, e)
         else:
             break
+    if latest is None:
+        return None
+    d, eps = latest
     if not eps or eps <= 0:
+        return None
+    if expire and date_str > eps_valid_through(d):
         return None
     return price / eps
 
