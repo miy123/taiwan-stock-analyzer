@@ -457,8 +457,8 @@ def cells_backtest_run(run, every=None, regime=True):
     """
     backtest_results.json 的一個 run。換股間隔依序讀 run 的 every、label、method；
     都讀不到就留空（不拿整份檔案的 meta 去猜 —— 那是最近一次執行寫的，見 evidence._run_every）。
-    regime=False：不取 by_regime_1m —— 腳本重跑時那一塊是從舊檔沿用的，不是這一次算的
-    （這一次算的由腳本自己記）。
+    regime=False：不取 by_regime_1m —— backtest_research 自己會記這一次算的分盤勢平均（regime_cells），
+    再從 run 裡取一次會讓同一格記兩次。回填舊檔時才取（第 8 步以前那一塊是從舊檔沿用的 179 期舊表）。
     """
     every = every or _every_from(run, run.get("label"), run.get("method"))
     out = []

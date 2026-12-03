@@ -33,6 +33,11 @@
    都是下一版（以及工作目錄這份）的開頭（見 services/trial_ledger）。
    改寫或刪掉任何一筆試驗，多重檢定的分母就不可信了。
 
+6. **畫面讀的實證檔必須是現行的**（第 8 步加的）：backtest_results.json 每個 run 都要記資料版本、
+   程式裡讀的 run 都要存在（AST：關鍵字、位置參數、預設值）、分盤勢表要是這一次算的
+   （有判讀規則、期數與 run 對得上）、策略表的分盤勢模型要查得到、各實證檔要是同一份價格快照算的。抓的是「名字是新的、數字是舊的」——畫面曾經讀一個修正前的
+   舊 run（factor_3y，持股頁一直顯示修正前的 t=2.21），分盤勢說明讀的是從舊檔沿用的 179 期舊表。
+
 用法：
     python3 check_consistency.py            # 兩項都跑
     python3 check_consistency.py --numbers  # 只掃靜態檢查（快，不用渲染頁面）
@@ -46,8 +51,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-# 掃描哪些檔案的字串常數
-UI_FILES = ["app.py", "services/ui.py"]
+# 掃描哪些檔案的字串常數：app.py 與 services/ 底下每一支（第 8 步以前只掃 app.py 與 ui.py，
+# 其他模組裡會出現在畫面上的字串 —— 策略的 note／sort_desc、evidence 的判定文字 —— 寫死數字也掃不到）。
+# docstring 與註解仍然不掃：那是寫給開發者的說明（第 8 步清掉的「139 期」「+7.18%」就在 docstring 裡，
+# 這一條抓不到，要靠文件同步）。
+# NOT_BACKTEST_FILES 是**不是回測結果**的固定數字，明確列出來、附理由，不要整批放行：
+#   · catalyst_impact.py —— 新聞類型的「行業慣例」股價反應範圍（畫面上標成方向性估算、非本專案量的）。
+#     要不要保留這種沒有出處的經驗值，是產品決定（第 9 步）。
+NOT_BACKTEST_FILES = {"services/catalyst_impact.py"}
+UI_FILES = ["app.py"] + sorted(
+    str(p.relative_to(ROOT)) for p in (ROOT / "services").glob("*.py")
+    if str(p.relative_to(ROOT)) not in NOT_BACKTEST_FILES)
 
 # 寫死實證數字的樣式
 HARDCODED = [
@@ -419,6 +433,116 @@ def check_pages(stock_id):
     return ok
 
 
+# ── 檢查 6：畫面讀的實證檔必須是現行的 ─────────────────────────────────────
+EVIDENCE_FILES = ("strategy_comparison.json", "trend_score_thresholds.json", "score_thresholds.json",
+                  "factor_model_results.json", "portfolio_sim.json")
+# 讀 backtest_results run 的函式，以及 run 是第幾個位置參數（呼叫時用位置傳 run 也要抓得到）
+_RUN_READERS = {"get_stats_for_model": 2, "ev_stats_model": 2, "all_model_rows": 1, "ev_rows": 1,
+                "benchmark_return": 1, "ev_bench": 1, "run_periods": 0, "ev_run_periods": 0,
+                "run_desc": 0, "ev_run_desc": 0, "run_method": 0, "ev_run_method": 0,
+                "run_caveats": 0, "ev_run_caveats": 0}
+
+
+def _str_const(n):
+    return n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else None
+
+
+def _code_run_keys():
+    """
+    程式裡指名讀的 backtest_results run（用 AST，不看註解與 docstring）：
+    任何呼叫的 `run="…"` 關鍵字參數、上面那些讀取函式用位置傳的 run、參數名為 run 的字串預設值，
+    以及 evidence 的 PRIMARY_RUNS／_REGIME_RUNS。
+    """
+    keys = {}
+    for rel in ["app.py"] + [str(p.relative_to(ROOT)) for p in (ROOT / "services").glob("*.py")]:
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                for kw in n.keywords:
+                    if kw.arg == "run" and _str_const(kw.value):
+                        keys.setdefault(_str_const(kw.value), f"{rel}:{n.lineno}")
+                fname = (n.func.attr if isinstance(n.func, ast.Attribute)
+                         else n.func.id if isinstance(n.func, ast.Name) else None)
+                pos = _RUN_READERS.get(fname)
+                if pos is not None and len(n.args) > pos and _str_const(n.args[pos]):
+                    keys.setdefault(_str_const(n.args[pos]), f"{rel}:{n.lineno}")
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = n.args.args + n.args.kwonlyargs
+                defaults = ([None] * (len(n.args.args) - len(n.args.defaults)) + list(n.args.defaults)
+                            + list(n.args.kw_defaults))
+                for a, d in zip(args, defaults):
+                    if a.arg == "run" and d is not None and _str_const(d):
+                        keys.setdefault(_str_const(d), f"{rel}:{n.lineno}")
+    sys.path.insert(0, str(ROOT))
+    from services import evidence as ev
+    for k in tuple(getattr(ev, "PRIMARY_RUNS", ())) + tuple(getattr(ev, "_REGIME_RUNS", ())):
+        keys.setdefault(k, "services/evidence.py:PRIMARY_RUNS")
+    return keys
+
+
+def check_evidence_current():
+    """回傳問題清單（見模組說明的檢查 6）。"""
+    import json
+    problems = []
+    try:
+        bt = json.loads((ROOT / "backtest_results.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return [f"讀不到 backtest_results.json：{e}"]
+    runs = bt.get("runs") or {}
+    snaps = {}
+    for k, r in runs.items():
+        sid = (r.get("data_snapshot") or {}).get("id")
+        if not sid:
+            problems.append(f"backtest_results.json 的 run「{k}」沒有 data_snapshot —— 不知道是哪份資料、"
+                            "哪一版程式算的（第 8 步以前的 factor_3y／robustness_1y 就是這樣的舊 run）")
+        else:
+            snaps[f"backtest_results.json:{k}"] = sid
+        n = r.get("periods") or 0
+        reg = r.get("by_regime_1m") or {}
+        tots = {m: sum((c or {}).get("periods") or 0 for c in (regs or {}).values())
+                for m, regs in reg.items()}
+        over = next(((m, t) for m, t in tots.items() if n and t > n), None)
+        if over:
+            problems.append(f"run「{k}」的分盤勢表「{over[0]}」共 {over[1]} 期，比這個 run 的 {n} 期還多 —— "
+                            "是從舊檔沿用的，不是這一次算的")
+        elif reg and n and max(tots.values()) < 0.9 * n:
+            # 這一次算的表，資料完整的模型各盤勢加起來就是這個 run 的期數；差太多就是別的 run 的表
+            problems.append(f"run「{k}」的分盤勢表最多只涵蓋 {max(tots.values())} 期，這個 run 有 {n} 期 —— "
+                            "不是這一次算的")
+        if reg and not r.get("by_regime_rule"):
+            problems.append(f"run「{k}」有分盤勢表卻沒有 by_regime_rule —— 現行的 backtest_research 一定會寫，"
+                            "沒有就是舊檔沿用的")
+    for key, where in sorted(_code_run_keys().items()):
+        if key not in runs:
+            problems.append(f"{where} 讀 backtest_results.json 的 run「{key}」，但檔案裡沒有這個 run")
+    sys.path.insert(0, str(ROOT))
+    from services.strategies import STRATEGIES
+    from services import evidence as ev
+    regime_models = set()
+    for k in getattr(ev, "_REGIME_RUNS", ()):
+        regime_models |= set(((runs.get(k) or {}).get("by_regime_1m") or {}))
+    for s in STRATEGIES:
+        m = s.get("evidence_model")
+        if m and m not in regime_models:
+            problems.append(f"策略「{s['key']}」的 evidence_model「{m}」在分盤勢表裡查不到"
+                            f"（{'、'.join(getattr(ev, '_REGIME_RUNS', ()))}）")
+    for f in EVIDENCE_FILES:
+        try:
+            d = json.loads((ROOT / f).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            problems.append(f"讀不到 {f}")
+            continue
+        sid = (d.get("data_snapshot") or {}).get("id")
+        if not sid:
+            problems.append(f"{f} 沒有 data_snapshot")
+        else:
+            snaps[f] = sid
+    if len(set(snaps.values())) > 1:
+        problems.append("各實證檔不是同一份價格快照算的："
+                        + "、".join(f"{k}＝{v}" for k, v in sorted(snaps.items())))
+    return problems
+
+
 # ── 檢查 5：試驗紀錄簿只能往後加 ────────────────────────────────────────────
 def check_ledger():
     """
@@ -494,6 +618,18 @@ def main():
         print("\n  紀錄簿只能往後加。寫錯的試驗不要刪，再跑一次讓新的那筆蓋過去（摘要取最新的一次）。")
     else:
         print("  ✅ 紀錄簿完整")
+
+    print("\n" + "=" * 78)
+    print("檢查 6：畫面讀的實證檔是不是現行的（run 有資料版本、分盤勢表是這一次算的、同一份快照）")
+    print("=" * 78)
+    ehits = check_evidence_current()
+    if ehits:
+        failed = True
+        for msg in ehits:
+            print(f"  ❌ {msg}")
+        print("\n  實證檔要由研究腳本重跑產生；畫面只讀現行的 run（見 services/evidence.py）。")
+    else:
+        print("  ✅ 實證檔都是現行的")
 
     if not args.numbers:
         print("\n" + "=" * 78)

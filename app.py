@@ -25,10 +25,13 @@ from services.evidence import (
     run_periods as ev_run_periods,
     trend_bucket_stats as ev_trend_bucket, trend_bucket_rows as ev_trend_rows,
     strategy_stats as ev_strategy_stats,
+    strategy_ranking as ev_strategy_ranking,
     strategy_walk_forward as ev_strategy_wf,
     verdict as ev_verdict, all_model_rows as ev_rows,
     benchmark_return as ev_bench,
     get_stats_for_model as ev_stats_model, regime_stats_for_model as ev_regime_model,
+    run_desc as ev_run_desc, run_method as ev_run_method, run_caveats as ev_run_caveats,
+    run_command as ev_run_command,
     horizon_efficacy as ev_horizon_efficacy,
 )
 from services.sector import analyse_sectors, get_industry_map
@@ -41,7 +44,7 @@ from services.strategies import STRATEGIES, LABELS as STRAT_LABELS, \
 from services.ui import (
     overheat_badge, trend_cell, score_legend, bucket_table,
     health_cell, potential_cell, divergence_note, health_grade, health_explainer,
-    strategy_caption, strategy_table, cross_evidence, pe_addon_note,
+    strategy_caption, strategy_table, cross_evidence, pe_addon_note, bucket_verdict,
     backtest_method_note, nonoverlap_note, dist_basis_note, exit_plan,
     hold_longer_note as _hold_longer_note, cmp_periods as _cmp_periods,
     limits_note as _limits_note,
@@ -682,6 +685,13 @@ def render_fundamental_tab(stock_id: str, info: dict, financials: dict):
         _rel = _peer.get("rel_pct")
         _rel_txt = (f"，本檔 {_rel:+.0f}%" if _rel is not None
                     else "，本檔無本益比（虧損或無資料）")
+        # 「低本益比」的實證從實證檔讀（相對同業便宜，官方快照、2005 起每天進場），不要寫死結論
+        _lp60 = ev_strategy_stats("lowpe", 60)
+        _lp_txt = ((f"本專案回測過「相對同業便宜」選股，持有3個月超額 {_lp60['excess']:+.2f}%"
+                    f"（t={_lp60['t']:+.2f}，"
+                    + ("顯著為負" if _lp60.get("significant") and _lp60["excess"] < 0 else
+                       "顯著為正" if _lp60.get("significant") else "未達顯著")
+                    + "），體質分也已把估值移出。") if _lp60 else "體質分也已把估值移出。")
         st.caption(
             f"💡 **同業對照**：{_peer['industry']} 共 {_peer['n']} 檔，"
             f"本益比中位數 **{_peer['median']:.1f}**{_rel_txt}。"
@@ -689,8 +699,7 @@ def render_fundamental_tab(stock_id: str, info: dict, financials: dict):
             "取**中位數而非平均**（分布右偏，幾檔百倍股就能把平均拉高一截；"
             "只算上市又會丟掉一半同業）。外部網站多半報「只算上市的平均」，"
             "所以數字會比這裡高，不是其中一邊抓錯。"
-            "**這個對照只供定位參考、不進任何分數** —— 本專案回測過純低本益比"
-            "的持有報酬顯著為負，體質分也已把估值移出。"
+            "**這個對照只供定位參考、不進任何分數** —— " + _lp_txt
         )
 
     # ── 財報趨勢（毛利率／每股淨值是不是越來越高）──────────────────────────
@@ -1341,15 +1350,19 @@ def render_recommendation_tab(
         # 兩個分數常常不一致，直接說明為什麼，而不是讓使用者自己猜
         if (not _stale) and abs(_long_sc - rec["total_score"]) >= 15:
             higher = "趨勢結構分" if _long_sc > rec["total_score"] else "綜合評分"
+            _t60_ev = ev_strategy_stats("trend", 60)
+            _t60_txt = ((f"回測持有3個月超額 {_t60_ev['excess']:+.2f}%（t={_t60_ev['t']:+.2f}，"
+                         + ("顯著" if _t60_ev.get("significant") else "未達顯著") + "）。")
+                        if _t60_ev else "")
             st.info(
                 f"❓ **為什麼兩個分數差這麼多？**（{_long_sc} vs {rec['total_score']}）\n\n"
                 "它們量的是**不同東西**，不是互相矛盾：\n\n"
                 f"· **趨勢結構分 {_long_sc:.0f}**＝只看**價格結構**"
                 "（距季線、均線排列、季線斜率）在全市場的相對位置。"
-                "這是回測驗證過的**進場時機**訊號。\n\n"
+                "這是本站排序用的主訊號，" + _t60_txt + "\n\n"
                 f"· **綜合評分 {rec['total_score']}**＝再加上基本面（{rec['fund_score']}）、"
                 f"消息（{rec['news_score']}）、目標價，並扣除融資籌碼風險。"
-                "這是**體質與風險**的總覽，但預測力弱得多。\n\n"
+                "這是**體質與風險**的總覽；其中基本面、消息、目標價沒有歷史資料可以回測。\n\n"
                 f"目前 **{higher}** 較高。常見情境：**股價長期走勢很強、但基本面偏弱或"
                 "散戶槓桿過重**——趨勢還在，但底子與籌碼有隱憂。"
                 "兩者都看，不要只憑一個數字下決定。"
@@ -1467,8 +1480,7 @@ def render_recommendation_tab(
     st.markdown("#### ⏱ 短中期評分（輔助）")
     st.info(
         "📌 **這些分數的差別是「用多長週期的指標計算」，不是「建議你抱多久」。**\n\n"
-        "兩者互相獨立——實證顯示**即使你只想抱一週，用上方的趨勢結構分選股仍然最好**。"
-        "所以不要因為想做短線就改看短線分。\n\n"
+        "兩者互相獨立：想做短線不代表要改看短線分。各週期分數的實證列在下方（都讀實證檔）。\n\n"
         "「長期」不在這裡，因為那就是上方的**趨勢結構分**——"
         "全站只留一個長期數字，避免同一檔出現兩個都叫長線的分數。"
     )
@@ -1568,11 +1580,25 @@ def render_recommendation_tab(
             "光說「買進」不夠——這裡用 ATR（真實波動幅度）換算出場點。停損取「現價−2×ATR」"
             "與近20日低點中較合理者；停利優先用加權目標價。"
         )
+        # 停損與風報比的實證從 backtest_results.json（main_3y）讀，不要寫死結論
+        _sl = {h: ev_stats_model("長線", h) for h in (20, 60)}
+        _rr = ev_stats_model("高風報比", 20)
+        _sl_parts = [f"持有{('1個月' if h == 20 else '3個月')} {d['excess_return']:+.2f}% → "
+                     f"{d['excess_with_stoploss']:+.2f}%"
+                     for h, d in _sl.items() if d and d.get("excess_with_stoploss") is not None]
+        _sl_worse = bool(_sl_parts) and all(
+            d["excess_with_stoploss"] < d["excess_return"]
+            for d in _sl.values() if d and d.get("excess_with_stoploss") is not None)
+        _sl_txt = ((("⚠️ **回測：加上這個停損後，平均超額變低**" if _sl_worse else
+                     "回測：加上這個停損前後的平均超額")
+                    + f"——同一批選股（「長線」模型、{ev_run_desc()}）用同一套停損規則："
+                    + "、".join(_sl_parts) + "（沒有檢定兩者的差是否顯著）。") if _sl_parts else "")
+        _rr_txt = (f"「依風報比 R:R 排序選股」持有1個月超額 {_rr['excess_return']:+.2f}%"
+                   f"（t={_rr['t_stat']:+.2f}，{'顯著' if _rr.get('significant') else '未達顯著'}）。"
+                   if _rr else "")
         st.warning(
-            "⚠️ **回測實證：機械式 2×ATR 停損會嚴重侵蝕長期報酬**——滾動回測顯示，"
-            "同樣的選股加上此停損後，超額報酬明顯下降（持有越久傷害越大，因為會被洗出後續反彈的部位）。"
-            "另外「依風報比 R:R 排序選股」在回測中**無效**（超額報酬為負）。"
-            "→ 建議把停損價當作**風險意識與部位控管的參考**，而非機械執行的出場規則。"
+            _sl_txt + _rr_txt
+            + "→ 建議把停損價當作**風險意識與部位控管的參考**，而非機械執行的出場規則。"
         )
         rp = risk_plan
         k1, k2, k3, k4 = st.columns(4)
@@ -1607,18 +1633,24 @@ def render_recommendation_tab(
     if _bsc is not None:
         b = ev_trend_bucket(_bsc, 20)
         if b:
-            ok = b.get("excess", 0) > 0
-            bc = "#4caf50" if ok else "#f44336"
+            # 判定一律走 ui.bucket_verdict（持股頁卡片也用它）：看校準過的顯著性，不是只看正負。
+            # 第 8 步以前只要超額為正就打 ✅、寫「值得進場」，連不顯著的 50~60 分那一格也是。
+            bi, bc, _phrase = bucket_verdict(b)
+            btxt = {"✅": "，歷史上**顯著**贏過大盤。",
+                    "🟡": (f"，為正但**這一格本身未達顯著**（買進線 {TREND_BUY_BAR:.0f} 的依據是各格單調、"
+                          "超額在這裡由負轉正，不是單一格的顯著性）。"),
+                    "⛔": "。此區間歷史上**顯著**輸給大盤，追價需謹慎。",
+                    "⚠️": "。此區間歷史超額為負（未達顯著），追價需謹慎。"}[bi]
+            _crit = f"，門檻 ±{b['t_crit']:.2f}" if b.get("t_crit") else ""
             st.markdown(f"""
 <div style="background:#161b26;border-left:4px solid {bc};border-radius:6px;
             padding:10px 14px;margin:8px 0;">
   <span style="color:{bc};font-weight:700;">
-    {'✅' if ok else '⚠️'} 趨勢結構分 {_bsc:.0f} 落在 {b['range']} 區間</span>
+    {bi} 趨勢結構分 {_bsc:.0f} 落在 {b['range']} 區間</span>
   <span style="color:#cfd8dc;font-size:13px;">
     — 歷史上此區間持有1個月的**超額報酬 {b.get('excess', 0):+.2f}%、
-    贏大盤比率 {b.get('beat_rate', 0):.0f}%**（t={b.get('t', 0):+.2f}、
-    {b.get('periods', 0)} 期）
-    {'，屬於值得進場的區間。' if ok else '。此區間歷史超額為負，追價需謹慎。'}
+    贏大盤比率 {b.get('beat_rate', 0):.0f}%**（t={b.get('t', 0):+.2f}{_crit}、
+    {b.get('periods', 0)} 期）{btxt}
   </span>
 </div>""", unsafe_allow_html=True)
 
@@ -2076,9 +2108,7 @@ def render_smart_screener_page():
                  "（例如 12 倍以下）量到的其實是「哪些產業本來就便宜」，"
                  "半導體與電子零組件的中位數都接近 29 倍，再便宜也進不去。\n\n"
                  "虧損股（沒有本益比）與同業檔數不足的一律不通過。\n\n"
-                 "⚠️ 這個條件**本身是負向的**：同場回測裡「相對同業便宜」是"
-                 "五個策略中最差的一個。疊在動能類策略上很可能拖低報酬，"
-                 "實際影響見下方選股頁的說明。",
+                 + _pe_help_evidence(),
         )
         pe_bar = _pe_opts[_pe_label]
         st.session_state["smart_pe_bar"] = pe_bar
@@ -2186,30 +2216,28 @@ def render_smart_screener_page():
         # ⚠️ 分環境檢驗只做在舊的同家族模型上，**不是本策略的定義**。
         #    先前這裡直接寫「此策略歷史超額報酬 X%」，等於把別的模型的成績
         #    掛在這個策略名下。現在明確標示它是誰量的。
+        # ⚠️ 分盤勢的數字只是**分組平均、沒有檢定**，所以不給 ✅／⚠️ 判定（第 8 步以前正值就打 ✅，
+        #    而且讀的是修正前的 179 期舊表）。也不再寫「走查顯示固定用一個模型較好」——
+        #    現在的實證檔裡沒有那份走查結果，畫面不能替它背書。
         cur_reg = regime.get("regime", "neutral")
         rs = ev_regime_model(sdef["evidence_model"], cur_reg) \
             if sdef["evidence_model"] else {}
         if rs:
-            good = rs["excess_return"] > 0
-            rc = "#4caf50" if good else "#f44336"
+            _rs_run = {"official_2005": "2005 年起", "main_3y": "近 3 年"}.get(rs.get("run"), "")
             st.markdown(f"""
-<div style="background:#161b26;border-left:4px solid {rc};border-radius:6px;
+<div style="background:#161b26;border-left:4px solid #78909c;border-radius:6px;
             padding:10px 14px;margin:0 0 10px 0;">
-  <span style="color:{rc};font-weight:700;">
-    {'✅' if good else '⚠️'} 在目前的「{regime.get('label', '')}」環境下：
-    同家族模型的歷史超額報酬 {rs['excess_return']:+.2f}%</span>
+  <span style="color:#b0bec5;font-weight:700;">
+    📊 在目前的「{regime.get('label', '')}」環境下：
+    同家族模型持有1個月的平均超額 {rs['excess_return']:+.2f}%</span>
   <span style="color:#cfd8dc;font-size:13px;">
-    （分環境樣本 {rs['periods']} 期；量的是舊模型
-    「{sdef['evidence_model']}」，**不是本策略現在的定義**，僅供方向參考）
-    {'——與目前盤勢相符。' if good else '——這種盤勢下該家族歷史表現不佳。'}
+    （回測裡歸為「{rs['regime_label']}」的 {rs['periods']} 期，{_rs_run}；量的是舊模型
+    「{sdef['evidence_model']}」，**不是本策略現在的定義**；只是分組平均、沒有做顯著性檢定，僅供參考）
   </span>
 </div>""", unsafe_allow_html=True)
-            if not good:
-                st.info(
-                    f"💡 目前大盤為「{regime.get('label', '')}」，這一類策略在這種環境的"
-                    "歷史表現不佳。**但走查驗證顯示：與其隨盤勢換策略，不如固定用同一個模型**"
-                    "——滾動走查中「每折重挑最佳模型」的成績，輸給從頭到尾固定用趨勢結構分。"
-                )
+            if rs.get("rule"):
+                st.caption(f"回測裡的盤勢是這樣分的：{rs['rule']}。畫面上方的大盤環境由 App 另外判讀"
+                           "（也看季線與近 60 日報酬），兩者不一定一致。")
         else:
             st.caption(
                 f"（本策略尚未做分環境檢驗，因此不顯示「{regime.get('label', '')}」"
@@ -2544,13 +2572,13 @@ def render_smart_screener_page():
         return
     if not view:
         if strategy == "contrarian":
-            st.warning("目前股池中沒有『低基期且有題材』的個股（多頭時本來就稀少）。"
-                       "回測顯示這類逆勢策略在多頭失效、空頭才強，找不到標的是正常的。")
+            st.warning("目前股池中沒有『低基期且潛力分達標』的個股（多頭時本來就稀少），"
+                       "找不到標的是正常的。")
         elif strategy == "limitup":
             st.warning("目前偵測不到近期連日漲停的個股（可能 API 暫時不可用，或市場尚未收盤）。")
         else:
-            st.warning(f"目前沒有達買進線的個股——大盤為「{regime.get('label','')}」，"
-                       "門檻已依環境調整。可改用『🌱 逆勢潛伏』尋找其他機會。")
+            st.warning(f"目前沒有符合這個策略條件的個股（大盤為「{regime.get('label','')}」）。"
+                       "可以把加選的門檻調鬆，或改看其他策略；各策略的實證見下方對照表。")
         return
 
     display = view[:top_n]
@@ -2587,10 +2615,16 @@ def render_smart_screener_page():
                               annotation_text=f"買進線 {TREND_BUY_BAR:.0f}",
                               annotation_position="right")
             _edge_rows = ev_trend_rows(60)
-            if _edge_rows:
-                _edge_lo = _edge_rows[-1]["lo"]
+            # 從最高一格往下，連續顯著為正的那一段的起點（第 8 步以前固定畫最高一格、寫「優勢集中」）
+            _edge_lo = None
+            for _r in reversed(_edge_rows or []):
+                if _r["excess"] > 0 and _r.get("significant"):
+                    _edge_lo = _r["lo"]
+                else:
+                    break
+            if _edge_lo is not None:
                 fig_bar.add_hline(y=_edge_lo, line_dash="dot", line_color="#4caf50",
-                                  annotation_text=f"優勢集中 {_edge_lo:.0f}+",
+                                  annotation_text=f"以上各格顯著為正 {_edge_lo:.0f}+",
                                   annotation_position="right")
         fig_bar.update_layout(
             height=300, title=dict(text=metric_name, font=dict(size=13, color="#aaa")),
@@ -2614,8 +2648,8 @@ def render_smart_screener_page():
         st.caption("⚠️ 逆勢潛伏本質是「還沒漲」，可能長期沉潛或題材落空。"
                    + (f" 同場回測：持有3個月超額 {_c['excess']:+.2f}%"
                       f"（t={_c['t']:+.2f}、贏大盤 {_c['beat_rate']:.0f}%）。" if _c else "")
-                   + (f" 分環境檢驗顯示它在多頭為 {_cr['excess_return']:+.2f}%，"
-                      "屬逆勢型，多頭請避開。" if _cr else ""))
+                   + (f" 同家族舊模型「潛力潛伏」在回測裡的多頭期（{_cr['periods']} 期）平均超額 "
+                      f"{_cr['excess_return']:+.2f}%（只是分組平均，沒有檢定）。" if _cr else ""))
     elif strategy == "lowpe":
         _lp = ev_strategy_stats("lowpe", 60)
         _lp1 = ev_strategy_stats("lowpe", 20)
@@ -2627,10 +2661,16 @@ def render_smart_screener_page():
                 _tag = ("顯著" if _d.get("significant") else
                         f"未達門檻 ±{_d['t_crit']:.2f}" if _d.get("t_crit") else "未檢定")
                 _lp_parts.append(f"持有{_lab}超額 {_d['excess']:+.2f}%（t={_d['t']:+.2f}，{_tag}）")
-        st.caption("⚠️ 回測顯示**單純買最低本益比贏不了大盤**"
+        _lp_neg = all(_d["excess"] <= 0 for _d in (_lp1, _lp) if _d)
+        st.caption(("⚠️ 回測顯示**相對同業便宜贏不了大盤**" if _lp_neg and (_lp1 or _lp)
+                    else "回測：相對同業便宜")
                    + (f"（{'、'.join(_lp_parts)}）" if _lp_parts else "")
-                   + (f"，而且**不穩定**：走查前半 {_lw['first_half']:+.2f}%、"
-                      f"後半 {_lw['second_half']:+.2f}%" if _lw else "")
+                   + ((f"，而且**不穩定**（前後半段變號）：走查前半 {_lw['first_half']:+.2f}%、"
+                       f"後半 {_lw['second_half']:+.2f}%"
+                       if _lw["first_half"] * _lw["second_half"] < 0 else
+                       f"；走查前半 {_lw['first_half']:+.2f}%、後半 {_lw['second_half']:+.2f}%（前後同向）")
+                      if _lw and _lw.get("first_half") is not None and _lw.get("second_half") is not None
+                      else "")
                    + "。低本益比多半反映衰退預期而非便宜。此頁供你自行研判，不是推薦。")
     elif strategy == "limitup":
         st.caption("⚠️ 漲停股波動極大、籌碼凌亂，追高風險高。請務必參考卡片上的風報比與停損幅度，嚴格控管部位。")
@@ -2641,10 +2681,16 @@ def render_smart_screener_page():
         st.markdown(strategy_table(60))
         st.markdown("\n**持有 1 個月的排名不一樣：**\n")
         st.markdown(strategy_table(20))
-        _lw2 = ev_strategy_wf("lowpe", 60)
-        st.caption("⚠️ 走查前後半段變號（⚠️翻盤）代表該策略不穩定，全期平均會掩蓋這件事"
-                   + (f"——超低本益比就是典型：前半 {_lw2['first_half']:+.2f}%、"
-                      f"後半 {_lw2['second_half']:+.2f}%。" if _lw2 else "。"))
+        _flips = []
+        for _k, _ in ev_strategy_ranking(60):
+            _w = ev_strategy_wf(_k, 60)
+            if _w and _w.get("first_half") is not None and _w.get("second_half") is not None \
+                    and _w["first_half"] * _w["second_half"] < 0:
+                _flips.append(f"{STRAT_LABELS[[s['key'] for s in STRATEGIES].index(_k)]}"
+                              f"（前半 {_w['first_half']:+.2f}%、後半 {_w['second_half']:+.2f}%）")
+        st.caption("⚠️ 走查前後半段變號（⚠️翻盤）代表該策略不穩定，全期平均會掩蓋這件事。"
+                   + ("持有3個月變號的：" + "、".join(_flips) + "。" if _flips
+                      else "目前五個策略持有3個月的前後半段都同向。"))
         # 做法與限制一定要跟數字放在一起。使用者問過「真的有嚴格驗證過去
         # 時間點嗎」——在那之前這裡只有好看的超額報酬，沒有任何一句話說
         # t 是在重疊視窗上算的、或股票池只含今天還在上市的公司。
@@ -2712,19 +2758,31 @@ def render_sector_view(results):
                 + ("拿族群動能當**過濾條件**會把好股票一起砍掉。" if _worse else
                    "族群動能當**過濾條件**沒有證據會更好。")
             )
-        _lag = ev_stats_model("強勢族群落後股", 20, run="main_3y")
-        _lag3 = ev_stats_model("強勢族群落後股", 60, run="main_3y")
-        _ctrl = ev_stats_model("弱勢族群落後股(對照)", 20, run="main_3y")
+        _lag = ev_stats_model("強勢族群落後股", 20)
+        _lag3 = ev_stats_model("強勢族群落後股", 60)
+        _ctrl = ev_stats_model("弱勢族群落後股(對照)", 20)
         if _lag:
-            st.error(
-                "⛔ **但「補漲」是錯覺**——「強勢族群裡還沒跟上的落後股」"
-                f"1個月超額 **{_lag['excess_return']:+.2f}%**"
-                + (f"、3個月 **{_lag3['excess_return']:+.2f}%**" if _lag3 else "")
-                + f"，贏基準率僅 {_lag.get('beat_benchmark_rate', 0):.0f}%。"
-                "**族群強不代表落後股會補漲**，落後通常有它落後的理由。"
-                + (f"（對照組「弱勢族群的落後股」更差：{_ctrl['excess_return']:+.2f}%，"
-                   f"t={_ctrl['t_stat']:+.2f}）" if _ctrl else "")
-            )
+            # 結論看校準過的顯著性：第 8 步以前不論數字一律寫「⛔ 補漲是錯覺」，
+            # 但官方資料重跑後落後股是 1 個月約 0%、3 個月小幅為負，都不顯著。
+            _lags = [d for d in (_lag, _lag3) if d]
+            _lag_neg = any(d.get("significant") and d["excess_return"] < 0 for d in _lags)
+            _lag_pos = any(d.get("significant") and d["excess_return"] > 0 for d in _lags)
+            _lag_body = (
+                f"（{ev_run_desc()}）「強勢族群裡還沒跟上的落後股」"
+                f"1個月超額 **{_lag['excess_return']:+.2f}%**（t={_lag['t_stat']:+.2f}）"
+                + (f"、3個月 **{_lag3['excess_return']:+.2f}%**（t={_lag3['t_stat']:+.2f}）" if _lag3 else "")
+                + f"，贏基準率 {_lag.get('beat_benchmark_rate', 0):.0f}%"
+                + (f"；對照組「弱勢族群的落後股」1個月 {_ctrl['excess_return']:+.2f}%"
+                   f"（t={_ctrl['t_stat']:+.2f}）" if _ctrl else "")
+                + "。")
+            if _lag_neg:
+                st.error("⛔ **但「補漲」是錯覺**——" + _lag_body
+                         + "**族群強不代表落後股會補漲**，落後通常有它落後的理由。")
+            elif _lag_pos:
+                st.success("✅ **落後股顯著補漲**——" + _lag_body)
+            else:
+                st.warning("🟡 **沒有證據支持「補漲」**——" + _lag_body
+                           + "落後股的 1 個月與 3 個月都沒有達到統計顯著：族群強不代表落後股會補漲。")
 
         rows_html = []
         for i, s in enumerate(sectors[:14], 1):
@@ -2795,13 +2853,10 @@ def render_evidence_table():
     if not meta:
         return
     st.markdown("---")
-    with st.expander(f"📚 各模型歷史實證"
-                     f"（近3年 {ev_run_periods('main_3y') or '—'} 期滾動回測）",
-                     expanded=False):
-        st.caption(
-            f"**方法**：{meta.get('method', '')}　**樣本**：{meta.get('universe', '')}　"
-            f"**基準**：{meta.get('benchmark', '')}"
-        )
+    with st.expander(f"📚 各模型歷史實證（{ev_run_desc() or '—'}）", expanded=False):
+        # 做法與限制取「這張表讀的 run」自己的欄位；整份檔案的 meta 是最後一次執行寫的，
+        # 可能是另一個 run（第 8 步以前表是 main_3y、做法卻印 official_2005 的「每 1 交易日」）
+        st.caption(f"**方法**：{ev_run_method()}　**樣本**：{meta.get('universe', '')}")
         st.info(
             "🔑 **關鍵在「超額報酬」而非「報酬」**——多頭時什麼都在漲，只有超額報酬"
             "（贏過「隨便買全部」多少）才證明選股排序有價值。t 值要超過**校準門檻**才代表不是運氣"
@@ -2850,11 +2905,11 @@ def render_evidence_table():
 </table></div>""", unsafe_allow_html=True)
 
         st.markdown("**⚠️ 限制（務必一起看）**")
-        for c in meta.get("caveats", []):
+        for c in ev_run_caveats():
             st.markdown(f"　• {c}")
         st.caption(
-            f"未納入驗證的訊號：{meta.get('signals_excluded', '')}　"
-            f"｜ 重跑指令：`python3 backtest_research.py --stocks 450 --every 5 --years 3 --topn 10`"
+            f"未納入驗證的訊號：{meta.get('signals_excluded', '')}"
+            + (f"　｜ 重跑指令：`{ev_run_command()}`" if ev_run_command() else "")
         )
 
 
@@ -3367,6 +3422,29 @@ def render_cross_screen_page():
         st.markdown(backtest_method_note(60))
 
 
+def _below_bar_note(bar):
+    """買進線以下各分桶持有 1 個月的超額 —— 從分桶表判斷「全為負」，不寫死。"""
+    rows = [r for r in ev_trend_rows(20) if r["hi"] <= bar]
+    if not rows:
+        return ""
+    if all(r["excess"] < 0 for r in rows):
+        return f"回測顯示低於 {bar:.0f} 分的各區間，持有1個月的超額報酬全為負。"
+    neg = sum(1 for r in rows if r["excess"] < 0)
+    return f"回測顯示低於 {bar:.0f} 分的 {len(rows)} 個區間裡，{neg} 個持有1個月的超額報酬為負。"
+
+
+def _pe_help_evidence():
+    """估值門檻選單的說明：「相對同業便宜」在同場回測的名次與超額 —— 從實證檔讀，不寫死。"""
+    rank = [k for k, _ in ev_strategy_ranking(60)]
+    lp = ev_strategy_stats("lowpe", 60)
+    if not lp or "lowpe" not in rank:
+        return "實際影響見下方選股頁的說明。"
+    return (f"⚠️ 同場回測裡「相對同業便宜」持有3個月超額 {lp['excess']:+.2f}%（t={lp['t']:+.2f}，"
+            + ("顯著" if lp.get("significant") else "未達顯著")
+            + f"），在 {len(rank)} 個策略裡排第 {rank.index('lowpe') + 1}。"
+            "疊在其他策略上的實際影響見下方選股頁的說明。")
+
+
 # ─── Portfolio (我的持股) ─────────────────────────────────────────────────────
 
 def render_portfolio_page():
@@ -3376,29 +3454,26 @@ def render_portfolio_page():
         "投資建議與未實現損益，並找出「你持有、但系統轉為偏空」的警訊部位。"
     )
 
-    # 依回測結論排序：長線分是唯一穩健有效的訊號（超額+3.10%, t=4.75），
-    # 綜合評分只是弱有效（+0.81%, t=2.04），故預設用長線分排名。
-    # 實證數字一律從新的因子回測取，別再指向已移除的舊策略鍵
-    ev_trend = ev_stats_model("T1 趨勢(連續)", hold_days=20, run="factor_3y")
-    _ev_t60 = ev_strategy_stats("trend", 60)
-    ev_total = ev_stats_model("綜合強勢(技術)", hold_days=20, run="main_3y")
+    # 預設用趨勢結構分排名：App 的主訊號。它的實證與綜合評分的實證都從實證檔讀
+    # （趨勢分＝strategy_comparison.json，官方快照、2005 起每天進場；綜合評分＝backtest_results 的 primary_run），
+    # 名次、顯著與否都由數字決定，不寫在標籤上。
+    # ⚠️ 這裡以前讀 backtest_results.json 的 "factor_3y" —— 修正前的舊 run，沒有任何腳本會再寫它，
+    #    畫面因此一直顯示修正前的 t=2.21（第 8 步移除）。
+    ev_total = ev_stats_model("綜合強勢(技術)", hold_days=20)
+    _pf_trend_opt, _pf_total_opt = "📈 趨勢結構分", "綜合評分"
     rank_label = st.radio(
         "排名依據",
-        ["🏆 趨勢結構分（回測最強）", "綜合評分"],
+        [_pf_trend_opt, _pf_total_opt],
         horizontal=True, key="pf_rank_by",
         captions=[
-            (f"{ev_trend.get('periods', '—')}期回測・持有1個月超額 "
-             f"{ev_trend['excess_return']:+.2f}%、t={ev_trend['t_stat']:+.2f}"
-             + (f"；持有3個月 {_ev_t60['excess']:+.2f}%、t={_ev_t60['t']:+.2f}"
-                if _ev_t60 else "")
-             if ev_trend else "回測最強訊號"),
-            (f"{ev_total.get('periods', '—')}期回測・超額 "
+            strategy_caption("trend", 60),
+            (f"{ev_total.get('periods', '—')}期回測・持有1個月超額 "
              f"{ev_total['excess_return']:+.2f}%、t={ev_total['t_stat']:+.2f}"
              f"（{'顯著' if ev_total.get('significant') else '不顯著'}）"
-             if ev_total else "四面向加權，預測力弱"),
+             if ev_total else "四面向加權（尚未納入回測）"),
         ],
     )
-    rank_by_long = rank_label.startswith("🏆")
+    rank_by_long = rank_label == _pf_trend_opt
     with st.expander("📖 這些分數與門檻是什麼意思？（實證說明）", expanded=False):
         st.markdown(score_legend())
         with st.expander("🩺 體質分怎麼算的", expanded=False):
@@ -3414,7 +3489,7 @@ def render_portfolio_page():
 
 **買進線為什麼是 """ + f"{TREND_BUY_BAR:.0f}" + """？**
 """ + threshold_note(20) + """
-**真正的優勢集中在 90 分以上**——這也是為什麼選股頁只取前 10 名，
+**分數越高、超額越高**（上表；各格是否顯著也在表裡）——這也是為什麼選股頁只取前 10 名，
 而不是把所有及格的都列出來。
 
 **「超額報酬」是什麼？為什麼看它而不是報酬率？**
@@ -3428,7 +3503,6 @@ def render_portfolio_page():
 而且每次換股都要付 0.585% 的手續費與證交稅，短進短出會被成本吃掉。
 
 ⚠️ **限制**：""" + _limits_note() + """
-詳見 `BACKTEST_FINDINGS.md`。
 """)
 
     holdings = load_holdings()
@@ -3607,7 +3681,7 @@ def render_portfolio_page():
   <span style="color:#cfd8dc;font-size:13px;">
     —— {len(above)} 檔達標、<b>{len(below)} 檔未達標</b>，
     未達標部位佔總市值 <b>{pct_below:.0f}%</b>。
-    回測顯示低於 {pf_thr:.0f} 分的區間，持有1個月的超額報酬全為負。
+    {_below_bar_note(pf_thr)}
   </span>
 </div>""", unsafe_allow_html=True)
 

@@ -136,6 +136,25 @@ def horizon_cells(horizon: dict, selected_key=None, show_legend=True,
     )
 
 
+def bucket_verdict(b) -> tuple:
+    """
+    趨勢分某一格的判定 —— 三頁共用（個股頁「落在哪個區間」、持股頁卡片），**改一次三頁同步**。
+    看校準過的顯著性（trend_bucket_rows 已補上），不是只看正負：
+      ✅ 顯著為正　🟡 為正但未達顯著　⚠️ 為負但未達顯著　⛔ 顯著為負
+    回傳 (圖示, 顏色, 短語)。
+    ⚠️ 第 8 步以前兩頁都是「超額為正就 ✅」，連不顯著的 50~60 分那一格也是；只改一頁會讓同一檔股票
+       在兩頁得到相反的判定，所以收斂到這裡。
+    """
+    pos, sig = (b.get("excess") or 0) > 0, bool(b.get("significant"))
+    if pos and sig:
+        return "✅", "#4caf50", "顯著贏過大盤"
+    if pos:
+        return "🟡", "#ff9800", "為正但未達顯著"
+    if sig:
+        return "⛔", "#f44336", "顯著輸給大盤"
+    return "⚠️", "#ff9800", "為負但未達顯著"
+
+
 def evidence_badge(trend_score, hold_days=20, min_width=150) -> str:
     """
     該檔**趨勢結構分**落在哪個實證區間 → 歷史超額與贏大盤比率。
@@ -147,12 +166,11 @@ def evidence_badge(trend_score, hold_days=20, min_width=150) -> str:
     b = trend_bucket_stats(trend_score, hold_days)
     if not b:
         return f"<div style='min-width:{min_width}px;'></div>"
-    ok = b.get("excess", 0) > 0
-    color = "#4caf50" if ok else "#f44336"
+    icon, color, phrase = bucket_verdict(b)
     return (
         f"<div style='min-width:{min_width}px;font-size:11px;'>"
-        f"<div style='color:#78909c;'>趨勢分 {trend_score:.0f} 落在 {b['range']} 區間</div>"
-        f"<div style='color:{color};font-weight:700;'>{'✅' if ok else '⚠️'} "
+        f"<div style='color:#78909c;'>趨勢分 {trend_score:.0f} 落在 {b['range']} 區間（{phrase}）</div>"
+        f"<div style='color:{color};font-weight:700;'>{icon} "
         f"超額 {b.get('excess', 0):+.2f}%　贏大盤 {b.get('beat_rate', 0):.0f}%"
         f"　t={b.get('t', 0):+.1f}</div></div>"
     )
@@ -192,18 +210,26 @@ def threshold_note(hold_days=20) -> str:
     neg_txt = (f"**{neg[0]['lo']}–{neg[-1]['hi']} 分區間的超額報酬為負**"
                f"（{min(r['excess'] for r in neg):+.2f}% ~ "
                f"{max(r['excess'] for r in neg):+.2f}%），" if neg else "")
-    # 買進線比「轉正點」保守一級：轉正那一格通常 t 值極低（統計上與 0 沒差別），
-    # 拿它當門檻等於把雜訊當訊號。
-    # 要看的是**買進線下方那一格**——它若與 0 無異，就是「不要再往下放」的理由
+    # 買進線與轉正點的關係照實寫（第 8 步以前一律寫「買進線取較保守的 50 分」，那是轉正點還在 40 分時的說法；
+    # 官方資料上轉正點就是 50，買進線就是轉正的那一格，不是比它保守）。
+    # 買進線下方那一格若與 0 無異，就是「不要再往下放」的理由。
     bar_row = next((r for r in rows if r["hi"] <= BUY_BAR
                     and r["hi"] > BUY_BAR - 10), None)
-    bar_txt = ""
-    if bar_row and not bar_row.get("significant"):      # 校準門檻（trend_bucket_rows 已補上）
-        bar_txt = (f"　（{bar_row['range']} 分只有 {bar_row['excess']:+.2f}%、"
-                   f"t={bar_row['t']:+.2f}，與 0 無異，故買進線取較保守的 "
-                   f"{BUY_BAR:.0f} 分）")
+    below_txt = (f"{bar_row['range']} 分 {bar_row['excess']:+.2f}%、t={bar_row['t']:+.2f}，"
+                 + ("與 0 無異" if not bar_row.get("significant") else "顯著")
+                 if bar_row else "")
+    if thr == BUY_BAR:
+        bar_txt = f"　（買進線 {BUY_BAR:.0f} 就是轉正的那一格" + (f"；{below_txt}" if below_txt else "") + "）"
+    elif thr < BUY_BAR:
+        bar_txt = (f"　（買進線 {BUY_BAR:.0f} 比轉正點高"
+                   + (f"：{below_txt}，所以不往下放" if below_txt else "") + "）")
+    else:
+        bar_txt = f"　（⚠️ 轉正點高於買進線 {BUY_BAR:.0f}）"
+    sig_pos = [r for r in rows if r["excess"] > 0 and r.get("significant")]
+    sig_txt = (f"；{sig_pos[0]['lo']} 分以上 {len(sig_pos)} 格顯著為正" if sig_pos and all(
+        r.get("significant") for r in rows if r["lo"] >= sig_pos[0]["lo"]) else "")
     return (
-        f"{neg_txt}約 **{thr:.0f} 分以上轉正**{bar_txt}；優勢集中在最高區間 "
+        f"{neg_txt}約 **{thr:.0f} 分以上轉正**{bar_txt}{sig_txt}；最高區間 "
         f"**{top['range']} 分：超額 {top['excess']:+.2f}%、t={top['t']:+.2f}、"
         f"贏大盤 {top['beat_rate']:.0f}%**。"
         + (f"　分數與後續超額的單調性 ρ={rho:+.2f}。" if rho is not None else "")
@@ -579,7 +605,7 @@ def score_legend() -> str:
             return "🟡"
         return "✅" if d.get("excess", 0) > 0 else neg_icon
     lp_icon = "⛔" if any(_icon(d) == "⛔" for d in (lp1, lp)) else "🟡"
-    total = get_stats_for_model("綜合強勢(技術)", 20, run="main_3y") or {}
+    total = get_stats_for_model("綜合強勢(技術)", 20) or {}
 
     def fmt(d, extra=""):
         if not d:

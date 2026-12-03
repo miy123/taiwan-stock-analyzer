@@ -10,9 +10,10 @@
   改成宣告式之後，漏填欄位會在載入時就被 validate() 抓到，而不是等使用者點到才炸。
 
 每個策略必須提供：
-  key / label / caption / sort_desc / prelim_key / color
-  evidence_model — 對應 backtest_results.json 裡的模型名稱（None = 未回測）
-  evidence_run   — 該模型出自哪一次回測 run
+  key / label / sort_desc / prelim_key / color
+  evidence_model — 分盤勢說明用的「同家族舊模型」：backtest_results.json 裡的模型名稱，
+                   只拿來查分盤勢平均（`evidence.regime_stats_for_model`）；None＝沒有對應的模型。
+                   本策略自己的實證一律讀 strategy_comparison.json（`evidence.strategy_stats`）。
   metric(r)      — 卡片與長條圖顯示的主要數字
   filters        — [(說明, fn(r, ctx) -> (bool, 細節字串))]，**唯一的條件來源**：
                    select() 篩選、explain() 解釋、bar_note() 產生說明文字都讀它
@@ -236,8 +237,9 @@ def _trend(r):
     """
     連續趨勢結構分（0~100 百分位）—— **全站排序的主訊號**。
 
-    139 期回測、+60日超額 +7.18%(t=5.52、勝率66%)，是所有測過的模型裡最高的 t 值。
-    加動能/量能/資券/估值都更差（見 services/scoring 的表）。
+    實證一律讀實證檔（strategy_comparison.json、trend_score_thresholds.json），不要把數字寫在這裡。
+    ⚠️ 這裡原本寫「139 期回測、+60日超額 +7.18%(t=5.52、勝率66%)」，是修正前的舊算法；
+       官方快照（2005 起、每天進場）重跑後 3 個月 +2.78%、t 2.34，未達顯著（見 CLAUDE.md）。
 
     舊列（快取或舊版掃描）沒有 trend_score 時退回離散長線分——會偏差但不至於壞掉。
     """
@@ -263,24 +265,23 @@ def _f_trend_bar(r, ctx):
 STRATEGIES = [
     {
         "key": "trend", "label": "📈 趨勢結構分（主力）",
-        "caption": "趨勢結構分最高者　（強弱見策略對照表）",
         # 措辭刻意避開「贏過全市場 N%」這個句型——`check_consistency.py` 就是靠它
         # 從畫面文字挖出各頁的趨勢分來比對，說明文字裡再出現一次會混進去。
         "note": (f"分數就是百分位，{BUY_BAR:.0f} 分代表趨勢強度"
                  f"排在全市場前 {100 - BUY_BAR:.0f}%"),
         "sort_desc": "**連續趨勢結構分**（距季線／均線排列／季線斜率的橫斷面百分位）",
         "prelim_key": "trend_score", "color": "#66bb6a",
-        "evidence_model": "T1 趨勢(連續)", "evidence_run": "factor_3y",
+        # 趨勢結構分沒有對應的 backtest_research 模型（T1 在因子研究裡，沒有分盤勢表）
+        "evidence_model": None,
         "metric": _trend,
         "filters": [("趨勢結構分達買進線", _f_trend_bar)],
         "sort_key": lambda r, c: _trend(r),
     },
     {
         "key": "sectorhot", "label": "🏭 強勢族群＋趨勢分",
-        "caption": "限動能前5強族群　（同次回測不如純趨勢分）",
         "sort_desc": "**趨勢結構分**（限動能前5強族群）",
         "prelim_key": "trend_score", "color": "#26a69a",
-        "evidence_model": "強勢族群+長線分", "evidence_run": "main_3y",
+        "evidence_model": "強勢族群+長線分",
         "metric": _trend,
         "filters": [("屬於前5強族群", _f_hot_sector),
                     ("趨勢結構分達買進線", _f_trend_bar)],
@@ -288,13 +289,12 @@ STRATEGIES = [
     },
     {
         "key": "lowpe", "label": "💎 相對同業便宜",
-        "caption": "本益比比同業低的股票",
         "note": ("比的是**同業中位數**，不是絕對倍數——絕對規則量到的其實是"
                  "「哪些產業本來就便宜」。排除 <3 倍者：多半是業外一次性收益"
                  "灌大 EPS 的假低估"),
         "sort_desc": "**本益比相對同業的折價幅度**（折價最多的排前面）",
         "prelim_key": "prelim_lowpe", "color": "#ffd54f",
-        "evidence_model": None, "evidence_run": "factor_3y",
+        "evidence_model": None,
         "metric": lambda r: r.get("pe_rel_pct") or 0,
         "filters": [(f"本益比比同業低 {abs(PE_DISCOUNT_PCT):.0f}% 以上", _f_pe_vs_peer),
                     ("絕對本益比 ≥3 倍", _f_pe_floor)],
@@ -303,24 +303,22 @@ STRATEGIES = [
     },
     {
         "key": "limitup", "label": "🔥 漲停動能",
-        "caption": "近期連日漲停　（1個月最強，但波動極大）",
         "sort_desc": "**連續漲停天數 → 趨勢結構分**",
         # 初篩鍵決定「哪些股票會被補齊新聞/財報」。用 total_score 與漲停毫無關係，
         # 改用趨勢分初篩鍵，至少讓被深度分析的是趨勢也不差的漲停股。
         "prelim_key": "trend_score", "color": None,
-        "evidence_model": None, "evidence_run": "main_3y",
+        "evidence_model": None,
         "metric": _trend,
         "filters": [("近期連日漲停", _f_is_limitup)],
         "sort_key": lambda r, c: (r.get("max_streak", 0), _trend(r)),
     },
     {
         "key": "contrarian", "label": "🌱 逆勢潛伏（低基期）",
-        "caption": "低基期且有題材　⛔前後半段皆為負",
         # 「題材」（buzz）2026-09-16 已移出潛力分的計分（見 potential.WEIGHTS），
         # 排序說明不可以再寫它——這一行是選股頁「排序依據：」直接印出去的字。
         "sort_desc": "**潛力分**（低基期 40% × 前瞻 30% × 上漲空間 30%）",
         "prelim_key": "prelim_sleeper", "color": "#7986cb",
-        "evidence_model": "潛力潛伏", "evidence_run": "main_3y",
+        "evidence_model": "潛力潛伏",
         "metric": lambda r: (r.get("potential") or {}).get("total", 0),
         "filters": [("低基期 ≥45", _f_lowbase_45), ("潛力分 ≥45", _f_pot_45)],
         "sort_key": lambda r, c: ((r.get("potential") or {}).get("total", 0),
@@ -330,8 +328,10 @@ STRATEGIES = [
 
 # `bar_note` 已改為由 filters 生成（見 bar_note()），`uses_horizon` 在策略
 # 整併為 5 個之後全為 False、選單也移除了，兩個欄位都不再是必填。
-_REQUIRED = ("key", "label", "caption", "sort_desc", "prelim_key",
-             "color", "evidence_model", "evidence_run",
+# `caption` 與 `evidence_run`（第 8 步刪除）：沒有任何地方讀，內容卻還寫著「1個月最強」「同次回測不如純趨勢分」
+# 這類過時的結論與已刪除的 run（factor_3y）。選單說明由 `ui.strategy_caption()` 從實證檔生成。
+_REQUIRED = ("key", "label", "sort_desc", "prelim_key",
+             "color", "evidence_model",
              "metric", "filters", "sort_key")
 
 
@@ -353,7 +353,6 @@ validate()
 BY_KEY = {s["key"]: s for s in STRATEGIES}
 BY_LABEL = {s["label"]: s for s in STRATEGIES}
 LABELS = [s["label"] for s in STRATEGIES]
-CAPTIONS = [s["caption"] for s in STRATEGIES]
 
 
 def get(key_or_label):

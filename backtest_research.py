@@ -648,6 +648,9 @@ def main():
 
     # ── 分大盤環境檢驗：多頭有效的模型，空頭是否失效？ ────────────────────────
     regime_cells = []                   # 試驗紀錄簿：這次真的算出來的分盤勢平均（沒有 t）
+    # 寫進實證檔的分盤勢表（App 的「目前大盤環境下」說明讀它）。⚠️ 第 8 步以前這裡**只印不存**，
+    # 實證檔裡的 by_regime_1m 一直是從舊檔沿用的 179 期舊表（期數比它所在的 run 還多）。
+    regime_out = {}
     if regime_at and len(set(regime_at.values())) > 1:
         print("\n" + "=" * 104)
         print("■ 分大盤環境：超額報酬（持有1個月）—— 檢驗結論是否只在多頭成立")
@@ -673,6 +676,8 @@ def main():
             reg_rows.append({"name": m["name"], "cells": cells,
                              "mean": stat.mean(overall) if overall else 0,
                              "desc": m["desc"]})
+            regime_out[m["name"]] = {r: {"excess_return": round(c[0], 2), "periods": c[1]}
+                                     for r, c in cells.items() if c}
         for row in sorted(reg_rows, key=lambda x: -x["mean"]):
             line = f"{row['name']:<18}"
             for r in present:
@@ -807,7 +812,10 @@ def main():
         "benchmark_return": {str(h): round(stat.mean(bench_all[h]), 2)
                              for h in FWD if bench_all[h]},
         "models": models_out,
-        "by_regime_1m": payload.get("runs", {}).get(run_key, {}).get("by_regime_1m", {}),
+        # 這一次算出來的分盤勢平均（持有 1 個月的超額，各盤勢至少 3 期才記）；只是分組平均，沒有檢定
+        "by_regime_1m": regime_out,
+        "by_regime_rule": ("加權指數收盤與 60 日均線：收盤在均線上、均線比 5 日前高＝多頭；"
+                           "收盤在均線下、均線比 5 日前低＝空頭；其餘＝震盪（換股日當天判讀）"),
     }
     payload["meta"] = {
         "generated": datetime.date.today().isoformat(),
@@ -833,7 +841,8 @@ def main():
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n已存出 {_OUT}（run key: {run_key}）")
     ledger.record_quietly("backtest_research.py",
-                          # by_regime_1m 是從舊檔沿用的，不是這一次算的 → 只記這次的 regime_cells
+                          # 分盤勢平均已經在 regime_cells 裡（這一次算的）；by_regime_1m 是同一批數字，
+                          # 不要再從 run 裡取一次，否則同一格會記兩次
                           ledger.cells_backtest_run(payload["runs"][run_key], every=args.every,
                                                     regime=False) + regime_cells,
                           config={**ledger.config_of(args), "run_key": run_key}, argv=sys.argv[1:],

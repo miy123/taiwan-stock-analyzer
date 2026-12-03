@@ -1,13 +1,15 @@
 """
 回測實證資料 —— 讓 App 顯示「這個策略歷史上到底有沒有用」。
 
-資料來源：backtest_results.json（由 backtest_research.py 產生）。
-重點結論（近3年139期 + 近1年39期，兩期間排名一致）：
-  · 長線／中線的趨勢結構分方向為正，但改用校準門檻（2026-10-23）後不顯著
-  · 「低基期／還沒漲」系列（潛力潛伏、攻守兼備）方向為負，校準門檻下是否顯著依持有期而定
-    （各處的「顯著」一律由 _calibrated() 現算或讀實證檔，不要寫在說明文字裡）
-  · ATR 風報比篩選無效
-因此 App 不應把「潛力潛伏／攻守兼備」當成有實證支持的選股法，需明確標示。
+資料來源（都在專案根目錄，由研究腳本產生，官方快照 20261113-1826-twse）：
+  · strategy_comparison.json —— 五個策略的同場對照（App 的策略定義本身），**策略的實證一律讀這份**
+  · trend_score_thresholds.json —— 趨勢結構分的分桶
+  · backtest_results.json —— backtest_research 的各模型（official_2005 2005 起每天進場、main_3y 近 3 年；
+    畫面預設讀 `primary_run()`），含分盤勢平均（by_regime_1m，只是分組平均、沒有檢定）
+  · portfolio_sim.json —— 滾動持倉模擬（換股頻率、出場規則）
+結論不寫在這裡：各處的「顯著」一律由 _calibrated() 現算或讀實證檔，現況見 CLAUDE.md 文末各節。
+⚠️ 這裡原本寫的「近3年139期 + 近1年39期，兩期間排名一致」是修正前的兩個舊 run（robustness_1y、
+   factor_3y），第 8 步已從 backtest_results.json 移除。
 """
 
 import json
@@ -69,8 +71,8 @@ def _run_every(run: str):
 # best_strategies_for_regime。策略整併為 5 個之後它們全部沒有呼叫端，
 # 鍵名（momentum / bestproven / sleeper / balanced）也都是已刪除的策略——
 # 留著就是第二份會與策略表不一致的對照關係。
-# 現在策略表自己帶 `evidence_model` + `evidence_run`，一律用
-# get_stats_for_model() / regime_stats_for_model() 直接查。
+# 現在策略自己的實證一律讀 strategy_comparison.json（strategy_stats），策略表的 `evidence_model`
+# 只拿來查分盤勢平均（regime_stats_for_model）。
 #
 # 同時移除了 score_bucket_stats / buy_threshold / load_thresholds：它們讀的是
 # `score_thresholds.json`（**舊離散長線分**的分桶表）。分數換成連續趨勢分之後
@@ -86,26 +88,68 @@ def load_evidence() -> dict:
         return {}
 
 
-def get_stats_for_model(model_name, hold_days: int = 20, run: str = "main_3y"):
-    """直接以回測模型名稱查詢（策略表已帶 evidence_model，不必再經 STRATEGY_TO_MODEL）。"""
+# backtest_research 的模型實證從哪一次 run 讀：2005 起每天進場（official_2005，5 千多期）優先，
+# 沒有才退回近 3 年（main_3y）。⚠️ 第 8 步以前畫面一律讀 main_3y（139 期）：樣本小，幾乎什麼都不顯著，
+# 而 2005 起的 run 裡短線分、極短線分、強勢族群的落後股都顯著為負 —— 畫面低估了證據。
+PRIMARY_RUNS = ("official_2005", "main_3y")
+
+
+def primary_run() -> str:
+    """畫面預設讀的 backtest_research run（`PRIMARY_RUNS` 裡第一個存在的）。"""
+    runs = load_evidence().get("runs", {})
+    return next((r for r in PRIMARY_RUNS if r in runs), PRIMARY_RUNS[-1])
+
+
+def run_desc(run: str = None) -> str:
+    """某次 run 的樣本說明（「2005 年起、每天進場、5266 期」）—— 從 run 自己的欄位生成，不要寫死。"""
+    run = run or primary_run()
+    r = load_evidence().get("runs", {}).get(run) or {}
+    if not r:
+        return ""
+    every = r.get("every") or _run_every(run)
+    span = (f"{str(r['start'])[:4]} 年起" if r.get("start")
+            else "近 " + str(r.get("label") or "").split(" / ")[0].replace(".0 年", " 年").strip())
+    freq = "每天進場" if every == 1 else (f"每 {every} 個交易日換股" if every else "")
+    return "、".join(x for x in (span, freq, f"{r.get('periods', '—')} 期") if x)
+
+
+def get_stats_for_model(model_name, hold_days: int = 20, run: str = None):
+    """直接以回測模型名稱查詢；run 沒給就讀 `primary_run()`。"""
     ev = load_evidence()
     if not ev or not model_name:
         return {}
+    run = run or primary_run()
     models = ev.get("runs", {}).get(run, {}).get("models", {})
     d = dict(models.get(model_name, {}).get(str(hold_days), {}) or
              models.get(model_name, {}).get(hold_days, {}) or {})
     return _calibrated(d, "t_stat", hold_days, _run_every(run))
 
 
+# 分盤勢表從哪一次 run 讀：與模型實證同一個順序（全部歷史優先，含 2008 等空頭）
+_REGIME_RUNS = PRIMARY_RUNS
+
+
 def regime_stats_for_model(model_name, app_regime: str = "neutral") -> dict:
-    """指定模型在目前大盤環境下的歷史超額報酬。"""
+    """
+    指定模型在目前大盤環境下的歷史超額報酬（持有 1 個月）：
+    {excess_return, periods, regime_label, run, rule}。**只是分組平均，沒有檢定**，畫面不能把它當成實證判定。
+
+    ⚠️ 第 8 步以前這裡讀 main_3y 的 by_regime_1m，那一塊是從舊檔沿用的 179 期舊表（期數比 main_3y 還多），
+       backtest_research 每次都重算卻沒有寫回。現在讀這一次算的；run 沒有分盤勢表就回 {}。
+    """
     ev = load_evidence()
     if not ev or not model_name:
         return {}
-    table = ev.get("runs", {}).get("main_3y", {}).get("by_regime_1m", {})
-    bucket = _REGIME_MAP.get(app_regime, "震盪")
-    d = (table.get(model_name) or {}).get(bucket)
-    return dict(d, regime_label=bucket) if d else {}
+    # 大盤環境判讀失敗（unknown）就不給數字：不能拿「震盪」的平均假裝是目前環境
+    bucket = _REGIME_MAP.get(app_regime)
+    if not bucket:
+        return {}
+    for run in _REGIME_RUNS:
+        r = ev.get("runs", {}).get(run) or {}
+        d = ((r.get("by_regime_1m") or {}).get(model_name) or {}).get(bucket)
+        if d:
+            return dict(d, regime_label=bucket, run=run, rule=r.get("by_regime_rule"))
+    return {}
 
 
 def verdict(stats: dict) -> dict:
@@ -128,9 +172,10 @@ def verdict(stats: dict) -> dict:
             "note": "超額報酬為負或接近零"}
 
 
-def all_model_rows(hold_days: int = 20, run: str = "main_3y") -> list:
-    """Every backtested model at a holding period, best excess first."""
+def all_model_rows(hold_days: int = 20, run: str = None) -> list:
+    """Every backtested model at a holding period, best excess first（run 沒給就讀 `primary_run()`）。"""
     ev = load_evidence()
+    run = run or primary_run()
     models = ev.get("runs", {}).get(run, {}).get("models", {})
     every = _run_every(run)
     rows = []
@@ -142,9 +187,9 @@ def all_model_rows(hold_days: int = 20, run: str = "main_3y") -> list:
     return rows
 
 
-def benchmark_return(hold_days: int = 20, run: str = "main_3y"):
+def benchmark_return(hold_days: int = 20, run: str = None):
     ev = load_evidence()
-    b = ev.get("runs", {}).get(run, {}).get("benchmark_return", {})
+    b = ev.get("runs", {}).get(run or primary_run(), {}).get("benchmark_return", {})
     return b.get(str(hold_days), b.get(hold_days))
 
 
@@ -152,11 +197,10 @@ def meta() -> dict:
     return load_evidence().get("meta", {})
 
 
-# ── 分大盤環境（重要修正）────────────────────────────────────────────────────
-# 5年179期的分環境檢驗推翻了「潛力/低基期一律有害」的早期結論：
-#   動能類（長線/量能確認）：多頭 +3.95%、空頭仍 +0.62%（全環境皆可用）
-#   低基期類（潛力潛伏/攻守兼備）：多頭 -0.98%/-1.26%，但**空頭 +2.23%/+1.13%**
-# 因此策略優劣取決於當前市場環境，App 應依大盤狀態推薦，而非一概否定。
+# ── 分大盤環境 ──────────────────────────────────────────────────────────────
+# 分盤勢的數字由 backtest_research.py 每次重算、寫在各 run 的 by_regime_1m（只是分組平均，沒有檢定）。
+# ⚠️ 這裡原本寫著「5年179期的分環境檢驗…動能類多頭 +3.95%…低基期類空頭 +2.23%」等結論，
+#    那是修正前的舊表；不要再把數字寫在註解或畫面上，一律讀實證檔。
 
 # App 大盤 regime → 回測環境分類
 _REGIME_MAP = {
@@ -168,14 +212,10 @@ _REGIME_MAP = {
 
 # ── 四個週期分數的實證效力 ──────────────────────────────────────────────────
 # ⚠️ 命名澄清：這些分數的差別是「**用多長的指標計算**」，不是「**建議抱多久**」。
-# 兩者是獨立的：你可以用長線分選股、然後只抱一週（實測這樣也最好）。
-# 179期實證（超額報酬 / t值）：
-#   長線   1週+0.53%(2.61✳) 1個月+2.62%(4.71✳) 3個月+11.57%(6.32✳)
-#   中線   1週+0.28%(1.25 ) 1個月+1.90%(4.23✳) 3個月 +7.45%(6.00✳)
-#   短線   1週+0.39%(2.07✳) 1個月+1.29%(3.30✳) 3個月 +2.25%(3.04✳)
-#   極短線 1週-0.00%(-0.01) 1個月+0.23%(0.74 ) 3個月 +0.71%(1.00 ) ← 全不顯著
+# 兩者是獨立的：你可以用長線分選股、然後只抱一週。
+# ⚠️ 這裡原本有一張「179 期實證」的 t 值表（長線 3 個月 t=6.32 之類），是修正前的舊算法，已刪除。
 # 各週期分數的「基礎指標」—— 這是**事實描述**（那個分數在看什麼），不是實證數字，
-# 所以留在程式裡。效力判定（✅/🟡/🔴 與 t 值）一律由 backtest_results.json 生成。
+# 所以留在程式裡。效力判定（✅/🟡/🔴 與 t 值）一律由 backtest_results.json（`primary_run()`）生成。
 #
 # ⚠️ 這張表原本連效力與 t 值都寫死（「三種持有期都顯著（t=2.61/4.71/6.32）」）。
 #    2026-09-24 修掉重疊視窗造成的 t 高估之後，那些數字全部作廢，
@@ -432,7 +472,39 @@ def cross_top_n() -> int:
         "top_n_per_strategy", 20)
 
 
-def run_periods(run: str = "main_3y"):
-    """某次回測的期數 —— 說明文字要顯示期數時從這裡取，不要寫死。"""
-    r = load_evidence().get("runs", {}).get(run) or {}
+def run_periods(run: str = None):
+    """某次回測的期數 —— 說明文字要顯示期數時從這裡取，不要寫死（run 沒給就讀 `primary_run()`）。"""
+    r = load_evidence().get("runs", {}).get(run or primary_run()) or {}
     return r.get("periods")
+
+
+def run_method(run: str = None) -> str:
+    """某次 run 的做法說明（換股間隔取 run 自己的，不讀整份檔案的 meta —— 那是最後一次執行寫的）。"""
+    run = run or primary_run()
+    r = load_evidence().get("runs", {}).get(run) or {}
+    every = r.get("every") or _run_every(run)
+    m = load_evidence().get("meta", {}).get("method") or ""
+    return _EVERY_RE.sub(f"每 {every} 交易日", m) if every else m
+
+
+# 各 run 的重跑指令（與第 5 步、第 8 步實際產生它們的指令相同；價格快照預設就是最新的官方快照）
+_RUN_COMMANDS = {
+    "official_2005": "python3 backtest_research.py --start 2005-01-03 --every 1 --run-key official_2005",
+    "main_3y": "python3 backtest_research.py --years 3 --every 5",
+}
+
+
+def run_command(run: str = None) -> str:
+    """畫面上「重跑指令」：顯示的是哪個 run 就給哪個 run 的指令。"""
+    return _RUN_COMMANDS.get(run or primary_run(), "")
+
+
+def run_caveats(run: str = None) -> list:
+    """某次 run 的限制說明（文字，不是鍵名）：run 自己的 caveats，加上整份檔案共用的 t 值說明。"""
+    run = run or primary_run()
+    r = load_evidence().get("runs", {}).get(run) or {}
+    out = [str(v) for v in (r.get("caveats") or {}).values() if v]
+    t_note = (load_evidence().get("meta", {}).get("caveats") or {}).get("t_stat")
+    if t_note:
+        out.append(str(t_note))
+    return out
