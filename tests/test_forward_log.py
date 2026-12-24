@@ -223,6 +223,17 @@ def test_protocol_id_changes_with_protocol():
     assert fl.protocol_id(p2) != fl.protocol_id()
 
 
+def test_status():
+    from datetime import date
+    st = fl.status([], today=date(2027, 1, 10))
+    assert st["n"] == 0 and st["days_since"] is None and not st["today_done"]
+    es = [entry("2027-01-05T15:00:00+08:00"), entry("2027-01-05T09:00:00+08:00"),
+          entry("2027-01-08T10:00:00+08:00")]
+    st = fl.status(es, today=date(2027, 1, 10))
+    assert (st["n"], st["signal_dates"], st["days_since"], st["today_done"]) == (3, 2, 2, False), st
+    assert fl.status(es, today=date(2027, 1, 8))["today_done"], "今天記過就不再出現按鈕"
+
+
 def main():
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     failed = 0

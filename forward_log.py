@@ -6,8 +6,8 @@
     python3 forward_log.py status      # 記了幾筆、最近一筆、各持有期到期了幾個
     python3 forward_log.py --verify    # 雜湊鏈，以及已提交的部分沒被改寫
 
-選股頁每做一次全市場掃描也會自動記一筆（同一天只有最早那筆會被評估）。
-建議固定每週收盤後跑一次 record，讓訊號日平均散開。
+選股頁每做一次全市場掃描也會自動記一筆，選股頁也有「📮 現在記一筆」按鈕（同一天只有最早那筆會被評估）。
+建議大約每週記一次，讓訊號日平均散開。
 """
 
 import argparse
@@ -24,26 +24,12 @@ ROOT = Path(__file__).resolve().parent
 
 
 def cmd_record(args):
-    from services.universe import scan_universe
-    from services.limit_up import get_limit_up_stocks, merge_today
-    rows, _snap, frames = scan_universe(min_turnover=fl.PROTOCOL["min_turnover"])
-    note = []
-    try:
-        merge_today(rows, get_limit_up_stocks(top_n=30))
-    except Exception as exc:
-        note.append(f"今日漲停清單取不到（{exc}）")
-    try:
-        from services.market import get_market_regime
-        adj = get_market_regime().get("threshold_adj", 0)
-    except Exception as exc:
-        adj = 0
-        note.append(f"大盤環境取不到，綜合評分門檻不調整（{exc}）")
-    e = fl.record(rows, fl.data_date_of(frames), source="cli", regime_adj=adj)
+    e, notes = fl.record_now(source="cli")
     print(f"已記入向前紀錄第 {e['seq']} 筆：掃描 {e['n_scanned']} 檔、股票池 {len(e['pool'])} 檔、"
           f"資料日期 {e['data_date']}（{fl.log_path().name}）")
     for k, picks in e["picks"].items():
         print(f"  {k:<11} " + " ".join(p["code"] for p in picks))
-    for n in note:
+    for n in notes:
         print(f"⚠️ {n}", file=sys.stderr)
 
 

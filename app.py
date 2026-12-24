@@ -1977,6 +1977,40 @@ def _analyze_one_stock(stock_id: str, period: str = None, limit_up_info=None,
         return None
 
 
+def render_forward_log_box():
+    """
+    向前紀錄（第 10 步）：狀態＋「📮 現在記一筆」。使用者選擇不排程，靠想到就按。
+    今天已經記過就不出現按鈕（同一天只有最早一筆會被評估，再按沒有意義）。
+    記錄的條件是協定固定的（services/forward_log.PROTOCOL），與這頁目前選的門檻無關。
+    """
+    from services import forward_log as _fl
+    stt = _fl.status()
+    with st.expander(
+            "📮 向前紀錄" + ("：今天已記 ✅" if stt["today_done"]
+                            else (f"：上次 {stt['days_since']} 天前" if stt["days_since"] is not None
+                                  else "：還沒有紀錄")),
+            expanded=not stt["today_done"] and (stt["days_since"] is None or stt["days_since"] >= 7)):
+        st.caption(
+            "把系統**當下**選出的股票記下來，之後用真的走勢檢驗回測是不是高估了。"
+            f"條件固定（{_fl.PROTOCOL['min_turnover'] / 1e8:g} 億以上、只看上市、五個策略各前 "
+            f"{_fl.PROTOCOL['topn']} 名），跟你在這頁選的門檻無關。"
+            "大約每週記一次就好；在全市場模式按「重新掃描」也會自動記。"
+            f"目前共 {stt['signal_dates']} 個記錄日。")
+        if stt["today_done"]:
+            st.caption(f"今天已經記過了（{stt['last_ts'][11:16]}）；同一天只算最早那一筆。")
+        elif st.button("📮 現在記一筆", key="fwd_record_now"):
+            with st.spinner("掃描全市場並記錄中（有快取時約半分鐘，沒有約 3～5 分鐘）…"):
+                try:
+                    e, notes = _fl.record_now(source="app_button")
+                    st.success(f"已記下第 {e['seq'] + 1} 筆（資料日期 {e['data_date']}、股票池 {len(e['pool'])} 檔）。"
+                               "記得偶爾提交 forward_log.jsonl。")
+                    for n in notes:
+                        st.caption(f"⚠️ {n}")
+                except Exception as exc:
+                    st.error(f"這次沒有記到：{exc}")
+        st.caption("每季在終端機跑一次 `python3 forward_log.py evaluate` 看結果。")
+
+
 def render_smart_screener_page():
     st.title("🎯 智能選股")
     st.markdown(
@@ -2278,6 +2312,8 @@ def render_smart_screener_page():
             )
         else:
             st.caption("尚未掃描。掃過一次後，切換策略與調整門檻都不需要重抓資料。")
+
+    render_forward_log_box()
 
     # ── Full-market scan: analyse EVERY liquid listed stock, then deep-enrich ──
     if full_market and run_btn:

@@ -169,6 +169,43 @@ def record_quietly(*a, **kw):
         return None
 
 
+def record_now(source="cli", path=None):
+    """
+    自己跑一次全市場掃描再記一筆 —— 命令列 `forward_log.py record` 與選股頁的「📮 現在記一筆」按鈕共用。
+    掃描走 scan_universe（有硬碟快取，一小時內再按很快）。回傳 (entry, 注意事項)。
+    """
+    from services.universe import scan_universe
+    from services.limit_up import get_limit_up_stocks, merge_today
+    rows, _snap, frames = scan_universe(min_turnover=PROTOCOL["min_turnover"])
+    notes = []
+    try:
+        merge_today(rows, get_limit_up_stocks(top_n=30))
+    except Exception as exc:
+        notes.append(f"今日漲停清單取不到（{exc}）")
+    try:
+        from services.market import get_market_regime
+        adj = (get_market_regime() or {}).get("threshold_adj", 0)
+    except Exception as exc:
+        adj = 0
+        notes.append(f"大盤環境取不到，綜合評分門檻不調整（{exc}）")
+    return record(rows, data_date_of(frames), source=source, regime_adj=adj, path=path), notes
+
+
+def status(entries=None, today=None):
+    """
+    給畫面用：{n, signal_dates, last_ts, days_since, today_done}。
+    today_done＝今天已經記過（同一天再記不會被評估，所以按鈕不必再出現）。
+    """
+    entries = load() if entries is None else entries
+    today = today or date.today()
+    if not entries:
+        return {"n": 0, "signal_dates": 0, "last_ts": None, "days_since": None, "today_done": False}
+    last = max(e["ts"] for e in entries)
+    last_day = date.fromisoformat(last[:10])
+    return {"n": len(entries), "signal_dates": len(signal_dates(entries)), "last_ts": last,
+            "days_since": (today - last_day).days, "today_done": last_day == today}
+
+
 # ════════════════════════════════════════════════════════════════════════
 # 評估
 # ════════════════════════════════════════════════════════════════════════

@@ -2562,8 +2562,12 @@ python3 build_price_snapshot.py --source twse --asof 2026-10-21 # 約 5 分鐘�
   與 strategy_comparison 的量法一致）選出五個策略的前 10 名，連同股票池全部代號、資料日期、程式版本
   寫一筆到 `forward_log.jsonl`。選股走 App 同一套程式：`universe.view_filter`、`limit_up.merge_today`
   （第 10 步從 app.py 抽出來共用）、`strategies.select`。
-  - 兩個入口：`python3 forward_log.py record`（命令列，自己掃一次），以及選股頁每次全市場掃描自動記一筆
-    （`app` 來源；寫不進去只警告）。實測同一天兩個入口的前 10 名與選股頁畫面上的完全相同。
+  - 三個入口：`python3 forward_log.py record`（命令列）、選股頁的「📮 向前紀錄」區塊裡的「📮 現在記一筆」按鈕
+    （`app.render_forward_log_box`；兩者都呼叫 `forward_log.record_now`，自己掃一次），以及選股頁每次全市場掃描
+    自動記一筆（`app` 來源；寫不進去只警告）。實測同一天各入口的前 10 名與選股頁畫面上的完全相同。
+  - **不排程**（使用者決定，2026-12-24）：試過 launchd，macOS 不讓背景工作讀「文件」資料夾（Operation not permitted）。
+    所以靠想到就按：區塊標題顯示上次記錄是幾天前，超過 7 天自動展開；今天記過就不出現按鈕
+    （同一天只有最早一筆會被評估，`forward_log.status`）。
   - 記的是掃描那一輪、深度分析之前。趨勢分、族群、漲停、相對同業本益比不受影響；逆勢潛伏的潛力分在深度分析後
     會補上目標價，畫面上的名單可能差一兩檔。
   - 掃描少於 `MIN_SCANNED`（500）檔或算不出資料日期就不記（半套資料）。
