@@ -56,9 +56,9 @@ ROOT = Path(__file__).resolve().parent
 # docstring 與註解仍然不掃：那是寫給開發者的說明（第 8 步清掉的「139 期」「+7.18%」就在 docstring 裡，
 # 這一條抓不到，要靠文件同步）。
 # NOT_BACKTEST_FILES 是**不是回測結果**的固定數字，明確列出來、附理由，不要整批放行：
-#   · catalyst_impact.py —— 新聞類型的「行業慣例」股價反應範圍（畫面上標成方向性估算、非本專案量的）。
+#   （第 9 步拿掉了 catalyst_impact.py 的「行業慣例」數字，目前沒有例外。）
 #     要不要保留這種沒有出處的經驗值，是產品決定（第 9 步）。
-NOT_BACKTEST_FILES = {"services/catalyst_impact.py"}
+NOT_BACKTEST_FILES = set()
 UI_FILES = ["app.py"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "services").glob("*.py")
     if str(p.relative_to(ROOT)) not in NOT_BACKTEST_FILES)
@@ -435,7 +435,7 @@ def check_pages(stock_id):
 
 # ── 檢查 6：畫面讀的實證檔必須是現行的 ─────────────────────────────────────
 EVIDENCE_FILES = ("strategy_comparison.json", "trend_score_thresholds.json", "score_thresholds.json",
-                  "factor_model_results.json", "portfolio_sim.json")
+                  "factor_model_results.json", "portfolio_sim.json", "portfolio_sim_invvol.json")
 # 讀 backtest_results run 的函式，以及 run 是第幾個位置參數（呼叫時用位置傳 run 也要抓得到）
 _RUN_READERS = {"get_stats_for_model": 2, "ev_stats_model": 2, "all_model_rows": 1, "ev_rows": 1,
                 "benchmark_return": 1, "ev_bench": 1, "run_periods": 0, "ev_run_periods": 0,

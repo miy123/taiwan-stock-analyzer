@@ -694,7 +694,24 @@ def strategy_caption(key: str, hold_days: int = 60) -> str:
     if st.get("threshold_may_be_low"):
         crit += "⚠️門檻可能偏低"
     return (f"{icon} 第{rank}/{total}名　持有{lab}超額 **{st['excess']:+.2f}%**"
-            f"　t={st['t']:+.2f}{crit}　贏大盤 {st['beat_rate']:.0f}%")
+            f"　t={st['t']:+.2f}{crit}　贏大盤 {st['beat_rate']:.0f}%"
+            + (f"　·　{vs_0050_text(key, hold_days)}" if vs_0050_text(key, hold_days) else ""))
+
+
+def vs_0050_text(key: str, hold_days: int = 60, bold: bool = True) -> str:
+    """
+    「比 0050 多／少多少」—— 第 9 步的產品決定，選股頁每個策略的實證旁都要有。
+    數字與顯著與否全部讀實證檔（strategy_comparison.json 的 vs_0050，校準門檻），不要寫死。
+    """
+    from services.evidence import strategy_vs_0050
+    v = strategy_vs_0050(key, hold_days)
+    if not v:
+        return ""
+    exc = v["excess"]
+    word = "多" if exc >= 0 else "少"
+    num = f"**{abs(exc):.2f}%**" if bold else f"{abs(exc):.2f}%"     # 「多／少」已經講了方向
+    sig = "統計顯著" if v.get("significant") else "不顯著"
+    return f"比同期買 0050 {word} {num}（t={v['t']:+.2f}，{sig}）"
 
 
 def strategy_table(hold_days: int = 60) -> str:
@@ -803,21 +820,18 @@ def cross_evidence(keys, hold_days: int = 60) -> str:
 
 def exit_plan(trend_score, rank=None, compact=True) -> str:
     """
-    出場建議 —— **給條件，不給日期**。三頁共用，數字全部由實測檔生成。
+    出場建議 —— **建議「跌破買進線才賣」，另外兩種當參考**。三頁共用，數字全部由實測檔生成。
 
-    使用者問「能不能在排序的同時也建議出場時間」。`portfolio_sim.py` 把五種出場規則放在
-    同一套模擬上比，每一種都把所有起始位移跑過。這裡給兩種**條件**出場（跌破買進線、掉出前 N 名），
-    讓使用者擇一，各自附「同規則下的中位持有天數」，不給到期日。
+    第 9 步的產品決定（使用者，2026-12-18）：只主推一種條件，「掉出前 N 名就換」與
+    「持滿 60 個交易日就賣」列為參考做法，各附實測數字。
 
-    ⚠️ 誰較優、固定天數出場是正是負，**全部讀實證檔判斷，不要寫死**：
-      · 年化超額的範圍（所有起始位移）互相重疊就說「分不出高下」，不標較優 ——
-        第 3 步的預覽量到「跌破買進線才賣四個面向同時最佳」只是相位 0 那一條路徑的結果；
-      · 固定天數出場照實寫出每一種的中位數與範圍 —— 舊版寫「持滿 60 日是唯一為負的規則」，
-        第 6 步用官方全部歷史、所有相位重跑後不成立；
-      · 開頭那句也看數字：固定天數的中位數不輸條件出場時，不說「出場不看日期」，
-        改說「給的是條件，但固定天數不一定比較差」。
-    兩種條件是兩條不同的規則（中位持有天數差好幾倍），精簡版也要分開寫，不能寫成同一條規則的
-    兩個條件、再配上其中一條的持有天數。
+    ⚠️ 主推哪一種是**產品選擇，不是實證結論**，畫面要照數字講清楚：
+      · 參考做法的範圍（所有起始位移）與建議做法重疊，就說「分不出高下」；
+        參考做法的中位數較高時要點名（第 6 步實測：持滿 60 日 +7.5% 高於跌破買進線 +5.7%）；
+      · 某個參考做法在所有起始位移都高於建議做法，要警告 —— 那時這個建議就站不住了；
+      · 換手是否最低、持有天數也都讀實證檔，不要寫死「成本最低」；
+      · 持滿 20 日在所有起始位移都為負時照實警告（它不在參考清單，但那是使用者最可能想到的做法）。
+    精簡版只有一行：建議條件＋同規則中位持有天數，參考做法只列名稱與中位持有天數。
     """
     from services.evidence import exit_rules
     from services.scoring import BUY_BAR
@@ -829,81 +843,73 @@ def exit_plan(trend_score, rank=None, compact=True) -> str:
     er = exit_rules()
     if not er or trend_score is None:
         return ""
-    rk, br = er.get("rank") or {}, er.get("bar") or {}
+    br, rk, t60, t20 = (er.get(k) or {} for k in ("bar", "rank", "time60", "time20"))
     topn = load_portfolio_sim_topn()
     gap = trend_score - BUY_BAR
     cond = (f"跌破 {BUY_BAR:.0f} 分（目前 {trend_score:.0f}，還有 {gap:.0f} 分緩衝）"
             if gap >= 0 else f"**已跌破 {BUY_BAR:.0f} 分**（目前 {trend_score:.0f}）")
-    rank_cond = f"掉出前 {topn} 名" + (f"（目前第 {rank} 名）" if rank else "")
+    rank_now = f"目前第 {rank} 名，" if rank else ""
+    refs = [(f"掉出前 {topn} 名就換", rk), ("持滿 60 個交易日就賣", t60)]
+    refs = [(n, d) for n, d in refs if d.get("excess_annual_pct") is not None]
     if compact:
-        return (f"🚪 出場條件（擇一）：{cond}，同規則中位持有 **{_days(br)} 日**"
-                f"　·　或{rank_cond}，中位持有 **{_days(rk)} 日**")
-    # ⚠️ 先把值取出來再組字串：f-string 裡巢狀 `{}` 與同款引號在 Python 3.9
-    #    會直接語法錯誤，而**這個 App 實際是用 3.9 跑的**（見 CLAUDE.md）。
-    b_exc, r_exc = br.get("excess_annual_pct"), rk.get("excess_annual_pct")
-    b_mdd, r_mdd = br.get("max_drawdown_pct"), rk.get("max_drawdown_pct")
-    b_to = (br.get("avg_turnover") or 0) * 100
-    r_to = (rk.get("avg_turnover") or 0) * 100
+        ref_txt = "、".join(
+            (f"掉出前 {topn} 名（{rank_now}中位持有 {_days(d)} 日）" if d is rk
+             else f"持滿 60 日（中位持有 {_days(d)} 日）")
+            for n, d in refs)
+        return (f"🚪 建議出場：{cond}，同規則中位持有 **{_days(br)} 日**"
+                + (f"　·　參考做法：{ref_txt}" if ref_txt else ""))
 
     def _rng(d):
         lo, hi = d.get("excess_annual_min_pct"), d.get("excess_annual_max_pct")
-        return f"（起始位移範圍 {lo:+.1f} ~ {hi:+.1f}）" if lo is not None else ""
+        return f"（起始位移範圍 {lo:+.1f} ~ {hi:+.1f}）" if lo is not None and hi is not None else ""
 
-    # ⚠️ 不要寫死「保守／積極」的框架，也不要寫死誰較優：哪個比較好由數字自己排，
-    #    而且**所有起始位移的範圍重疊就不能說誰較優**。
-    rows = [("跌破買進線才賣", b_exc, b_mdd, b_to, _days(br), _rng(br), br),
-            ("掉出前 N 名就換", r_exc, r_mdd, r_to, _days(rk), _rng(rk), rk)]
-    rows = [x for x in rows if x[1] is not None]
-    rows.sort(key=lambda x: -x[1])
-    overlap = False
-    if len(rows) > 1:
-        lo0, hi1 = rows[0][6].get("excess_annual_min_pct"), rows[1][6].get("excess_annual_max_pct")
-        overlap = lo0 is None or hi1 is None or lo0 <= hi1
+    def _line(name, d):
+        exc, mdd = d.get("excess_annual_pct"), d.get("max_drawdown_pct")
+        to = (d.get("avg_turnover") or 0) * 100
+        mdd_txt = f"、最大回檔 {mdd:.1f}%" if mdd is not None else ""
+        return (f"**{name}** → 年化超額 {exc:+.1f}%{_rng(d)}{mdd_txt}、"
+                f"中位持有 {_days(d)} 日、換手 {to:.0f}%")
 
-    # 固定天數出場：每一種照實寫中位數與範圍，不預設它比較差
-    fixed = []
-    for n in (20, 60):
-        d = er.get(f"time{n}") or {}
-        med, lo, hi = d.get("excess_annual_pct"), d.get("excess_annual_min_pct"), d.get("excess_annual_max_pct")
-        if med is None:
-            continue
-        if hi is not None and hi < 0:
-            span = "所有起始位移都為負"
-        elif lo is not None and lo > 0:
-            span = f"所有起始位移都為正，{lo:+.1f} ~ {hi:+.1f}"
-        elif lo is not None:
-            span = f"起始位移範圍 {lo:+.1f} ~ {hi:+.1f}"
-        else:
-            span = ""
-        fixed.append((n, med, lo, hi, f"持滿 {n} 個交易日就賣 {med:+.1f}%" + (f"（{span}）" if span else "")))
-    head = "**出場不看日期，看條件。**"
-    if fixed:
-        meds = [f[1] for f in fixed]
-        best_cond = max((r[1] for r in rows), default=None)
-        if best_cond is not None and max(meds) >= best_cond:
-            # 固定天數的中位數不輸條件出場：畫面仍只給條件（要不要也給天數是產品決定），
-            # 但不能把它說成「看條件比較好」
-            head = "**這裡給的是出場條件、不是日期 —— 但實測固定天數不一定比較差。**"
-        lead = ("固定天數出場的結果要看選幾天：" if min(meds) < 0 <= max(meds) else
-                "固定天數出場實測年化超額為負：" if max(meds) < 0 else "固定天數出場實測：")
-        head += lead + "、".join(f[4] for f in fixed) + "。"
-        best_hi = max((r[6].get("excess_annual_max_pct") for r in rows
-                       if r[6].get("excess_annual_max_pct") is not None), default=None)
-        beat = [f for f in fixed if best_hi is not None and f[2] is not None and f[2] > best_hi]
-        if beat:
-            head += ("⚠️ 其中" + "、".join(f"持滿 {f[0]} 日" for f in beat)
-                     + "在所有起始位移都高於兩種條件出場 —— 「看條件」在這份實測裡沒有比較好。")
+    b_exc = br.get("excess_annual_pct")
+    if b_exc is None:
+        return ""
+    lines = [f"**建議：趨勢結構分跌破買進線（{BUY_BAR:.0f} 分）才賣。** 目前 {trend_score:.0f} 分"
+             + (f"，還有 {gap:.0f} 分緩衝。" if gap >= 0 else "，**已經跌破**。"),
+             "· " + _line("跌破買進線才賣（建議）", br)]
+    # markdown 的單一換行會被併成同一行，用硬換行（行尾兩個空白）
+    lines.append("其他做法（參考）：  \n" + "  \n".join("· " + _line(n, d) for n, d in refs) if refs else "")
 
-    lines = [head]
-    for i, (name, exc, mdd, to, days, rng, _d) in enumerate(rows):
-        tag = "**較優**" if (i == 0 and len(rows) > 1 and not overlap) else ""
-        lines.append(f"· **{name}** {tag} → 年化超額 {exc:+.1f}%{rng}、"
-                     f"最大回檔 {mdd:.1f}%、中位持有 {days} 日、換手 {to:.0f}%")
-    if overlap and len(rows) > 1:
-        lines.append("兩種條件出場的年化超額範圍（所有起始位移）互相重疊，**分不出高下**；"
-                     "差別在換手、回檔與持有多久。")
+    # 建議是產品選擇，實測站不站得住，照數字講
+    b_lo, b_hi = br.get("excess_annual_min_pct"), br.get("excess_annual_max_pct")
+    beat = [n for n, d in refs if b_hi is not None and d.get("excess_annual_min_pct") is not None
+            and d["excess_annual_min_pct"] > b_hi]
+    below = [n for n, d in refs if b_lo is not None and d.get("excess_annual_max_pct") is not None
+             and d["excess_annual_max_pct"] < b_lo]
+    higher = [n for n, d in refs if d["excess_annual_pct"] > b_exc and n not in beat]
+    notes = []
+    if beat:
+        notes.append("⚠️ " + "、".join(beat) + "在所有起始位移都高於建議做法 —— 這份實測不支持這個建議。")
+    if higher:
+        notes.append("、".join(higher) + "的實測中位數比建議做法高，但範圍重疊、**分不出高下**。")
+    if refs and not beat and not higher and len(below) < len(refs):
+        notes.append("建議做法的中位數最高，但和參考做法的範圍重疊、**分不出高下**。")
+    if refs and len(below) == len(refs):
+        notes.append("建議做法在所有起始位移都高於參考做法。")
+    tos = [(d.get("avg_turnover"), n) for n, d in refs if d.get("avg_turnover") is not None]
+    if br.get("avg_turnover") is not None and tos and br["avg_turnover"] < min(t for t, _ in tos):
+        notes.append("選它的理由是換手最低（交易成本最少）、規則與選股用的是同一條線；"
+                     "中位持有天數是事後統計，不是目標持有期。")
+    else:
+        notes.append("中位持有天數是事後統計，不是目標持有期。")
+    t20_hi = t20.get("excess_annual_max_pct")
+    if t20.get("excess_annual_pct") is not None and t20_hi is not None and t20_hi < 0:
+        notes.append(f"⚠️ 不要短抱：持滿 20 個交易日就賣的年化超額 {t20['excess_annual_pct']:+.1f}%，"
+                     "所有起始位移都為負。")
+    lines.append("\n\n".join(notes))
+
     src = _exit_source()
-    return ("\n\n".join(lines) + "\n\n" + _drawdown_warning(b_mdd, r_mdd)
+    b_mdd = br.get("max_drawdown_pct")
+    return ("\n\n".join(x for x in lines if x) + "\n\n" + _drawdown_warning(b_mdd, *[d.get("max_drawdown_pct") for _, d in refs])
             + (f"\n\n{src}" if src else ""))
 
 
@@ -943,6 +949,68 @@ def _drawdown_warning(*mdds) -> str:
                 "報酬是用「中途抱得住」換來的。")
     return (f"⚠️ 最深的一次回檔到 {worst:.0f}%，而同期基準只有 {b:.0f}%。"
             "報酬是用「中途抱得住」換來的。")
+
+
+def sizing_note() -> str:
+    """
+    「依波動調整」的實測說明 —— 全部由 portfolio_sim.json 與 portfolio_sim_invvol.json 生成。
+    分不分得出高下看所有起始位移的範圍有沒有重疊，不寫死（第 9 步：做成選項，畫面寫明實測結果）。
+    """
+    from services.evidence import sizing_comparison, load_portfolio_sim
+    rows = sizing_comparison()
+    if not rows:
+        return "依波動調整還沒有可以對照的實測（兩份持倉模擬不是同一份資料或同一組設定）。"
+
+    def _rng(r):
+        lo, hi = r.get("excess_annual_min_pct"), r.get("excess_annual_max_pct")
+        return (lo, hi) if lo is not None and hi is not None else None
+
+    usable = [r for r in rows if r["eq"].get("excess_annual_pct") is not None
+              and r["iv"].get("excess_annual_pct") is not None
+              and _rng(r["eq"]) and _rng(r["iv"])]
+    if not usable:
+        return "依波動調整還沒有可以對照的實測。"
+    higher = sum(r["iv"]["excess_annual_pct"] > r["eq"]["excess_annual_pct"] for r in usable)
+    iv_dom = [r for r in usable if _rng(r["iv"])[0] > _rng(r["eq"])[1]]
+    eq_dom = [r for r in usable if _rng(r["eq"])[0] > _rng(r["iv"])[1]]
+
+    def _fmt(r):
+        lo, hi = _rng(r)
+        return f"{r['excess_annual_pct']:+.1f}%（{lo:+.1f} ~ {hi:+.1f}）"
+
+    p = load_portfolio_sim()
+    rng, yrs = p.get("date_range"), p.get("years")
+    head = ("依波動調整：每次換股時，近 60 個交易日漲跌幅度越大的股票買越少、越小的買越多"
+            "（比例跟波動成反比）。")
+    src = (f"實測（{rng[0]} ~ {rng[1]}，{yrs:.1f} 年，同一批股票、同樣的換股日）："
+           if rng and yrs is not None else "實測：")
+    bar = next((r for r in usable if r["kind"] == "by_exit_rule" and r["key"] == "bar"), None)
+    body = ""
+    if bar:
+        body += (f"以建議的「跌破買進線才賣」來說，每檔一樣多年化超額 {_fmt(bar['eq'])}、"
+                 f"依波動調整 {_fmt(bar['iv'])}（括號是不同起始日的最差 ~ 最好）。")
+    body += f"出場規則與換股頻率共 {len(usable)} 種做法裡，依波動調整的中位數有 {higher} 種較高"
+    if not iv_dom and not eq_dom:
+        body += "，但每一種的範圍都和每檔一樣多重疊 —— **實測和每檔一樣多分不出高下**。"
+    else:
+        parts = []
+        if iv_dom:
+            parts.append(f"{len(iv_dom)} 種在所有起始日都比較高")
+        if eq_dom:
+            parts.append(f"{len(eq_dom)} 種在所有起始日都比較低")
+        body += "；依波動調整有 " + "、".join(parts) + "，其餘範圍重疊、分不出高下。"
+    if bar:
+        ce, ci = bar["eq"].get("cost_pct"), bar["iv"].get("cost_pct")
+        me, mi = bar["eq"].get("max_drawdown_pct"), bar["iv"].get("max_drawdown_pct")
+        extra = []
+        if ce is not None and ci is not None:
+            extra.append(f"累計交易成本 {ce:.0f}% → {ci:.0f}%"
+                         + ("（每次換股要把留著的股票調回比例）" if ci > ce else ""))
+        if me is not None and mi is not None:
+            extra.append(f"最深回檔 {me:.1f}% → {mi:.1f}%")
+        if extra:
+            body += "同一個出場規則，" + "、".join(extra) + "。"
+    return head + src + body
 
 
 def load_portfolio_sim_topn() -> int:

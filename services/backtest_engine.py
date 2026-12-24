@@ -77,7 +77,7 @@ import pandas as pd
 from services.backtest_stats import pit_universe, ols_hac
 from services.limit_up import streaks_from_closes, MAX_DAYS_AGO, MIN_STREAK
 from services.scoring import raw_factors, pct_rank_column, FACTOR_WEIGHTS, BUY_BAR
-from services.technical import calculate_indicators
+from services.technical import calculate_indicators, inv_vol_weights, VOL_LOOKBACK, VOL_MIN_OBS
 
 MIN_HISTORY = 260
 SELL_COST = 0.1425 + 0.3      # 手續費 + 證交稅（賣出才課），百分比
@@ -90,6 +90,10 @@ MISSINGS = ("drop", "own")
 REWEIGHTS = ("free", "drift")
 MARKS = ("grid", "daily")
 EXIT_MODES = ("rank", "buffer", "bar", "time")
+# 持股比例（simulate）：equal＝等權；invvol＝依訊號日（含）以前 VOL_LOOKBACK 個交易日的
+# 日報酬標準差取倒數（波動大的少買）。第 9 步為了回答「要不要提供波動調整」才加的，只配 reweight="drift"。
+SIZINGS = ("equal", "invvol")
+# VOL_LOOKBACK／VOL_MIN_OBS 定義在 services.technical（App 與引擎共用）
 # 非官方快照的本益比（估值快照反推的 EPS 時間軸）：fixed＝第 7 步修過的；legacy＝之前的做法（重現舊結果用）
 EPS_MODES = ("fixed", "legacy")
 # 資料缺口日：同一天至少這個比例、而且至少這麼多檔股票零成交（見 ResearchData.gap_days）
@@ -274,6 +278,7 @@ class ResearchData:
         self.period, self.market = period, market
         self._raw = raw_close
         self._vol = {}
+        self._vol_series = {}          # trailing_vol 用：代號 → 滾動日報酬標準差
         self._gap = None
         common = None
         for d in enriched.values():
@@ -709,6 +714,26 @@ class ResearchData:
         """`exec_fill` 的價格（見那裡的規則）。"""
         return self.exec_fill(code, date, execution)[0]
 
+    def trailing_vol(self, code, di):
+        """
+        `code` 在聯集日曆第 di 天（含）以前、自己最後 VOL_LOOKBACK 個交易日的日報酬標準差。
+        只用到 di 當天收盤為止的價格（訊號日收盤就知道），報酬用還原收盤（除權息不算漲跌）。
+        停牌補的平盤 K 棒報酬是 0，照算（那段期間真的沒有波動）。少於 VOL_MIN_OBS 個報酬回 None。
+        """
+        ser = self._vol_series.get(code)
+        if ser is None:
+            d = self.enriched.get(code)
+            if d is None:
+                return None
+            ser = (d["Close"].pct_change()
+                   .rolling(VOL_LOOKBACK, min_periods=VOL_MIN_OBS).std(ddof=1))
+            self._vol_series[code] = ser
+        pos = ser.index.searchsorted(self.common[di], side="right") - 1
+        if pos < 0:
+            return None
+        v = ser.iloc[pos]
+        return float(v) if np.isfinite(v) and v > 0 else None
+
     def close_wide(self):
         """聯集日曆上的收盤表（各股停牌時沿用最後收盤）—— 逐日記淨值用。"""
         if self._close_wide is None:
@@ -989,9 +1014,23 @@ def benchmark(data, grid, book, execution="next_open", missing="own", mark="dail
             "rets": rets, "dates": dates}
 
 
+def size_weights(data, di, codes, total=1.0, sizing="equal"):
+    """
+    把 total 分給 codes。equal＝平均分；invvol＝依 `trailing_vol(c, di)` 取倒數成比例。
+    算不出波動的（上市不到 VOL_MIN_OBS 天）給其他股票倒數的中位數 —— 不能丟掉，它是選股選進來的；
+    一檔都算不出就退回等權。
+    """
+    if not codes:
+        return {}
+    if sizing == "equal":
+        return {c: total / len(codes) for c in codes}
+    return inv_vol_weights({c: data.trailing_vol(c, di) for c in codes}, total)
+
+
 def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=None,
              buf_mult=2, topn=10, grid_days=5, buy_bar=BUY_BAR,
-             execution="next_open", missing="own", reweight="drift", mark="daily", prices=None):
+             execution="next_open", missing="own", reweight="drift", mark="daily", prices=None,
+             sizing="equal"):
     """
     跑一條淨值曲線（每 step 個網格點換一次股，從第 offset 個網格點開始）。
 
@@ -1006,6 +1045,8 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
     要買的這次不買（錢分給其他買得到的，都買不到就留現金）。reweight="free" 仍會把它們的權重免費重設，
     那是 free 本身的近似。
     prices：同一組 grid／book／成交設定的 `grid_prices` 快取（多條路徑共用，省掉重複查價）。
+    sizing：equal（等權）或 invvol（波動倒數，見 `size_weights`；只配 reweight="drift"）。
+      每次換股把能動的持股調到目標權重 —— 留著的股票也會依新的波動重新分配，調整量照收成本。
 
     回傳 {eq, cost, curve, curve_daily, rets（每段淨報酬，已扣成本）, dates, lives,
           turnover, rebalances, open_at_end}。
@@ -1013,6 +1054,10 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
     if reweight not in REWEIGHTS:
         raise ValueError(f"reweight 只能是 {REWEIGHTS}，收到 {reweight!r}")
     check_modes(execution, missing, mark, reweight)
+    if sizing not in SIZINGS:
+        raise ValueError(f"sizing 只能是 {SIZINGS}，收到 {sizing!r}")
+    if sizing != "equal" and reweight != "drift":
+        raise ValueError("sizing='invvol' 只能配 reweight='drift'（free 每個網格點都免費重設成等權）")
     if exit_mode not in EXIT_MODES:
         raise ValueError(f"exit_mode 只能是 {EXIT_MODES}，收到 {exit_mode!r}")
     if exit_mode == "time" and not hold_days:
@@ -1068,7 +1113,7 @@ def simulate(data, grid, book, step=1, offset=0, exit_mode="rank", hold_days=Non
                 rem = 1.0 - sum(fixed.values())
                 target = dict(fixed)
                 if movable:
-                    target.update({c: rem / len(movable) for c in movable})
+                    target.update(size_weights(data, grid[k], movable, rem, sizing))
                     new_cash = 0.0
                 else:
                     new_cash = rem

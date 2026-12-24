@@ -51,7 +51,7 @@ from services.scoring import BUY_BAR
 # 資料、網格評分、基準與持倉模擬一律走共用引擎（與 strategy_comparison 同一套）
 from services.backtest_engine import (
     ResearchData, score_grid, benchmark as engine_benchmark, simulate as engine_simulate,
-    grid_prices, max_drawdown, REALISTIC, EXECUTIONS, UNIVERSES, MISSINGS, REWEIGHTS, MARKS,
+    grid_prices, max_drawdown, REALISTIC, EXECUTIONS, UNIVERSES, MISSINGS, REWEIGHTS, MARKS, SIZINGS,
     min_len_for, official_guard, survivorship_free, add_eps_arg, eps_note, ledger_drop,
     SELL_COST, BUY_COST, ROUND_TRIP_COST,
 )
@@ -100,6 +100,10 @@ def main():
                     help="基準：path＝每條路徑各配一條同一批換股日、期間權重漂移的等權基準（預設；"
                          "要配 --missing own、--reweight drift）；grid＝所有路徑共用一條每個網格點"
                          "都重設等權的基準（舊；--grid 1 時等於每天重設）")
+    ap.add_argument("--sizing", choices=SIZINGS, default="equal",
+                    help="持股比例：equal＝等權（預設）；invvol＝依訊號日以前 60 日的波動取倒數（波動大的少買）。"
+                         "要配 --reweight drift。基準仍是同池等權。invvol 的結果寫到 portfolio_sim_invvol.json，"
+                         "不蓋掉畫面讀的 portfolio_sim.json")
     ap.add_argument("--phase", type=int, default=0,
                     help="網格起始日相位（0 ~ grid−1）。--grid 1 時沒有意義（所有相位都在裡面）")
     add_eps_arg(ap)
@@ -111,6 +115,8 @@ def main():
                  "其他組合會用不同的規則處理同一筆缺價。要換設定請先加 --missing own")
     if not 0 <= args.phase < args.grid:
         ap.error(f"--phase 要在 0 ~ {args.grid - 1}（--grid {args.grid}）")
+    if args.sizing != "equal" and args.reweight != "drift":
+        ap.error("--sizing invvol 要配 --reweight drift（free 每個網格點都免費重設成等權）")
     if args.bench == "path" and (args.missing != "own" or args.reweight != "drift"):
         ap.error("--bench path（基準跟路徑同日換股、期間權重漂移）要配 --missing own 與 --reweight drift；"
                  "權重每個網格點免費重設（free）的模擬請配 --bench grid")
@@ -206,7 +212,7 @@ def main():
         return engine_simulate(data, grid, book, step=step, offset=offset,
                                exit_mode=exit_mode, hold_days=hold_days, buf_mult=buf_mult,
                                topn=args.topn, grid_days=args.grid, buy_bar=BUY_BAR,
-                               prices=prices, **sim_kw)
+                               prices=prices, sizing=args.sizing, **sim_kw)
 
     def _med_days(lives):
         return float(np.median(lives)) if lives else None
@@ -366,7 +372,7 @@ def main():
         "data_snapshot": snap.describe(),
         "engine": {"universe": args.universe, "execution": args.execution,
                    "missing": args.missing, "reweight": args.reweight, "mark": args.mark,
-                   "phase": args.phase, "bench": args.bench},
+                   "phase": args.phase, "bench": args.bench, "sizing": args.sizing},
         "survivorship_free": survivorship_free(snap, data.enriched),
         # 只有算了本益比（趨勢分以外的策略）而且用的是 EPS 時間軸（非官方快照）才寫
         **(eps_note(data) if rows_kw.get("pe") else {}),
@@ -385,14 +391,18 @@ def main():
     }
     # ⚠️ 用 __file__ 錨定，不要用 CWD：讀取端（services/evidence.load_portfolio_sim）
     #    是用 __file__ 定位的，從別的目錄執行會寫到別處，而畫面照樣顯示舊數字。
+    # 波動調整（第 9 步的研究選項）另存一個檔，畫面讀的 portfolio_sim.json 只放等權的結果
     out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "portfolio_sim.json")
+                            "portfolio_sim.json" if args.sizing == "equal"
+                            else f"portfolio_sim_{args.sizing}.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n已存出 {out_path}")
     ledger.record_quietly("portfolio_sim.py",
                           ledger.cells_portfolio_sim(payload, exit_every=EXIT_EVERY),
-                          config=ledger.config_of(args, drop=ledger_drop(data, bool(rows_kw.get("pe")))),
+                          config=ledger.config_of(args, drop=ledger_drop(data, bool(rows_kw.get("pe")))
+                                                 # 等權就是加這個參數以前的預設：不記，免得同一個試驗被算成兩個
+                                                 + (("sizing",) if args.sizing == "equal" else ())),
                           argv=sys.argv[1:],
                           snapshot=snap.describe(), outputs=[out_path])
 

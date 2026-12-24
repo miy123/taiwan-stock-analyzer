@@ -313,6 +313,41 @@ def _pct_return(close: pd.Series, n: int):
     return (close.iloc[-1] / past - 1) * 100
 
 
+# ── 依波動調整持股比例（第 9 步）：App 與回測引擎共用的唯一實作 ──────────────
+# 波動＝最後 VOL_LOOKBACK 個交易日日報酬（還原收盤）的標準差；少於 VOL_MIN_OBS 個報酬算不出。
+# 實測（portfolio_sim_invvol.json vs portfolio_sim.json）與每檔一樣多**分不出高下**，
+# 畫面只能當選項、不能當建議。
+VOL_LOOKBACK = 60
+VOL_MIN_OBS = 20
+
+
+def trailing_vol(close: pd.Series):
+    """最後一天（含）以前 VOL_LOOKBACK 個交易日的日報酬標準差；算不出回 None。"""
+    if close is None or len(close) < VOL_MIN_OBS + 1:
+        return None
+    r = close.astype(float).pct_change().iloc[-VOL_LOOKBACK:].dropna()
+    if len(r) < VOL_MIN_OBS:
+        return None
+    v = float(r.std(ddof=1))
+    return v if np.isfinite(v) and v > 0 else None
+
+
+def inv_vol_weights(vols: dict, total: float = 1.0) -> dict:
+    """
+    {代號: 波動或 None} → {代號: 比例}，依波動倒數成比例分 total。
+    算不出波動的給其他股票倒數的中位數（它是選股選進來的，不能丟）；一檔都算不出就平均分。
+    """
+    if not vols:
+        return {}
+    known = [1.0 / v for v in vols.values() if v]
+    if not known:
+        return {c: total / len(vols) for c in vols}
+    fill = float(np.median(known))
+    raw = {c: (1.0 / v if v else fill) for c, v in vols.items()}
+    z = sum(raw.values())
+    return {c: total * x / z for c, x in raw.items()}
+
+
 # 單筆交易願意承受的總資金虧損比例（部位大小的推導基礎）。
 # 畫面文字一律引用它，不要另外寫死數字。
 RISK_PER_TRADE_PCT = 2.0

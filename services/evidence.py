@@ -358,6 +358,18 @@ def strategy_stats(key: str, hold_days: int = 60) -> dict:
     return _calibrated(d, "t", hold_days, cmp_.get("every") or 5)
 
 
+def strategy_vs_0050(key: str, hold_days: int = 60) -> dict:
+    """
+    某策略對 0050 的超額（同一批進場日、買 0050 抱同樣天數），含校準過的 significant。
+    第 9 步的產品決定：0050 是投資人真的買得到的替代方案，選股頁的實證旁要看得到它。
+    """
+    cmp_ = load_strategy_comparison()
+    d = ((cmp_.get("strategies", {}).get(key) or {}).get(f"h{hold_days}") or {}).get("vs_0050") or {}
+    if d.get("excess") is None or d.get("t") is None:
+        return {}
+    return _calibrated(d, "t", hold_days, cmp_.get("every") or 5)
+
+
 def strategy_walk_forward(key: str, hold_days: int = 60) -> dict:
     d = load_strategy_comparison().get("strategies", {}).get(key) or {}
     return (d.get("walk_forward") or {}).get(f"h{hold_days}") or {}
@@ -387,22 +399,62 @@ def cross_stats(key_a: str, key_b: str, hold_days: int = 60) -> dict:
     return {}
 
 
-_sim_cache = None
+_sim_cache = {}
 
 
-def load_portfolio_sim() -> dict:
-    """portfolio_sim.py 的滾動持倉模擬結果（出場規則、換股頻率、最大回檔）。"""
-    global _sim_cache
-    if _sim_cache is None:
+def load_portfolio_sim(sizing: str = "equal") -> dict:
+    """
+    portfolio_sim.py 的滾動持倉模擬結果（出場規則、換股頻率、最大回檔）。
+    sizing="invvol" 讀依波動調整比例的那一份（portfolio_sim_invvol.json，`--sizing invvol` 寫的）。
+    """
+    if sizing not in _sim_cache:
+        name = "portfolio_sim.json" if sizing == "equal" else f"portfolio_sim_{sizing}.json"
         try:
             from pathlib import Path as _P
-            p = _P(__file__).resolve().parent.parent / "portfolio_sim.json"
-            _sim_cache = json.loads(p.read_text(encoding="utf-8"))
+            p = _P(__file__).resolve().parent.parent / name
+            _sim_cache[sizing] = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             # 與 load_strategy_comparison / load_trend_buckets 一致：
             # 讀不到就當沒有，不要讓 ui.exit_plan 把整頁 render 拖掛。
-            _sim_cache = {}
-    return _sim_cache
+            _sim_cache[sizing] = {}
+    return _sim_cache[sizing]
+
+
+def sizing_comparison() -> list:
+    """
+    每檔一樣多 vs 依波動調整，同一份快照、同一組設定（只差 sizing）的逐列對照。
+    回傳 [{kind, key, label, eq, iv}]（eq／iv 是 portfolio_sim 的那一列）；兩份不可比就回 []。
+    """
+    eq, iv = load_portfolio_sim("equal"), load_portfolio_sim("invvol")
+    if not eq or not iv:
+        return []
+    if (eq.get("data_snapshot") or {}).get("id") != (iv.get("data_snapshot") or {}).get("id"):
+        return []
+    e1 = {k: v for k, v in (eq.get("engine") or {}).items() if k != "sizing"}
+    e2 = {k: v for k, v in (iv.get("engine") or {}).items() if k != "sizing"}
+    if e1 != e2 or (iv.get("engine") or {}).get("sizing") != "invvol":
+        return []
+    if any(eq.get(k) != iv.get(k) for k in ("topn", "date_range", "exit_every", "grid")):
+        return []
+    def _norm(r):
+        # 換股頻率表的中位數叫 excess_annual_median_pct、成本叫 avg_cost_pct；統一成出場規則表的鍵名
+        r = dict(r)
+        r.setdefault("excess_annual_pct", r.get("excess_annual_median_pct"))
+        r.setdefault("cost_pct", r.get("avg_cost_pct"))
+        r.setdefault("max_drawdown_pct", r.get("max_drawdown_median_pct"))
+        return r
+
+    out = []
+    for kind in ("by_exit_rule", "by_interval"):
+        a, b = eq.get(kind) or {}, iv.get(kind) or {}
+        for k in a:
+            # 「每 exit_every 日換股」就是出場規則表裡的「掉出前 N 名」，同一個模擬，不重複算
+            if kind == "by_interval" and str(k) == str(eq.get("exit_every")):
+                continue
+            if k in b:
+                out.append({"kind": kind, "key": k, "label": a[k].get("label", k),
+                            "eq": _norm(a[k]), "iv": _norm(b[k])})
+    return out
 
 
 def exit_rules() -> dict:
@@ -410,8 +462,9 @@ def exit_rules() -> dict:
     各種出場規則的實測結果 —— {mode: {label, excess_annual_pct,
     max_drawdown_pct, median_holding_days, avg_turnover, cost_pct}}。
 
-    畫面上不給「建議出場日期」、只給**出場條件**：固定天數出場有沒有為負、哪種條件出場較好，
-    一律讀這裡的數字（含所有起始位移的範圍）判斷，不要寫死（`ui.exit_plan`）。
+    畫面建議「跌破買進線才賣」，掉出前 N 名與持滿 60 日列為參考（第 9 步的產品決定）。
+    建議站不站得住、參考做法是否較高、持滿 20 日是否全為負，一律讀這裡的數字
+    （含所有起始位移的範圍）判斷，不要寫死（`ui.exit_plan`）。
     """
     return load_portfolio_sim().get("by_exit_rule") or {}
 

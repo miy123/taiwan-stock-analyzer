@@ -284,7 +284,7 @@ def scan_universe(min_turnover=1e7, period="2y", progress_cb=None, include_otc=T
     from services.technical import (
         calculate_indicators, calculate_technical_score, calculate_horizon_scores,
         dist_from_ma120, overheat_flag,
-        analyze_volume_price, calculate_risk_plan,
+        analyze_volume_price, calculate_risk_plan, trailing_vol,
     )
     from services.scoring import (
         raw_factors as _raw_factors, score_cross_section, save_distribution,
@@ -452,6 +452,8 @@ def scan_universe(min_turnover=1e7, period="2y", progress_cb=None, include_otc=T
                 # 連續趨勢分的原始因子；分數要等整批掃完才算得出百分位
                 "_factors": _raw_factors(df),
                 "r60": r60,
+                # 60 日日報酬標準差（依波動調整比例用；與 analysis.compute_scores 同一個實作）
+                "vol60": trailing_vol(df["Close"]),
                 "overheat": overheat_flag(pe=meta.get("pe"), r60=r60,
                                           news_score=None),
                 "turnover": meta.get("turnover"),

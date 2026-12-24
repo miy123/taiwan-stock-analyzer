@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from services.stock_data import (
     get_ticker_info, get_financials, get_news, POPULAR_STOCKS, _is_otc,
 )
-from services.technical import get_technical_signals
+from services.technical import get_technical_signals, inv_vol_weights
 from services.fundamental import analyze_fundamentals
 from services.news import get_all_news, calculate_news_sentiment_score, get_catalysts
 from services.recommendation import _action_for as _action_for_score
@@ -44,8 +44,8 @@ from services.strategies import STRATEGIES, LABELS as STRAT_LABELS, \
 from services.ui import (
     overheat_badge, trend_cell, score_legend, bucket_table,
     health_cell, potential_cell, divergence_note, health_grade, health_explainer,
-    strategy_caption, strategy_table, cross_evidence, pe_addon_note, bucket_verdict,
-    backtest_method_note, nonoverlap_note, dist_basis_note, exit_plan,
+    strategy_caption, strategy_table, cross_evidence, pe_addon_note, bucket_verdict, vs_0050_text,
+    backtest_method_note, nonoverlap_note, dist_basis_note, exit_plan, sizing_note,
     hold_longer_note as _hold_longer_note, cmp_periods as _cmp_periods,
     limits_note as _limits_note,
     trend_delta_badge,
@@ -487,26 +487,8 @@ def render_news_tab(stock_id: str, company_name: str):
                     shown_impacts.add(cat_key)
                     impact = get_catalyst_impact(cat_key)
                     if impact:
-                        with st.expander(
-                            f"📐 {impact['emoji']} 「{impact['title']}」類型的潛在營運影響估算",
-                            expanded=False,
-                        ):
-                            st.caption("⚠️ 以下為行業慣例的方向性估算，非該新聞的確切數字，請以原文內容為準。")
-                            icols = st.columns(2)
-                            with icols[0]:
-                                st.markdown(f"**股價反應（歷史慣例）**")
-                                st.info(impact["stock_reaction"])
-                                st.markdown(f"**潛在營收影響**")
-                                st.info(impact["revenue_impact"])
-                                st.markdown(f"**反映時間軸**")
-                                st.info(impact["revenue_horizon"])
-                            with icols[1]:
-                                st.markdown(f"**毛利率影響**")
-                                st.info(impact["margin_impact"])
-                                st.markdown(f"**主要風險**")
-                                st.warning(impact["risk_note"])
-                                st.markdown(f"**估算信心度**")
-                                st.caption(impact["confidence"])
+                        # 只給風險提醒、不給數字（第 9 步的產品決定，見 services/catalyst_impact.py）
+                        st.caption(f"⚠️ {impact['emoji']} 「{impact['title']}」類消息要注意：{impact['risk_note']}")
 
         if catalysts["negative"]:
             st.markdown("**📉 潛在利空催化劑**")
@@ -549,22 +531,7 @@ def render_news_tab(stock_id: str, company_name: str):
                     shown_impacts_neg.add(cat_key)
                     impact = get_catalyst_impact(cat_key)
                     if impact:
-                        with st.expander(
-                            f"📐 {impact['emoji']} 「{impact['title']}」類型的潛在營運影響估算",
-                            expanded=False,
-                        ):
-                            st.caption("⚠️ 以下為行業慣例的方向性估算，非該新聞的確切數字。")
-                            icols = st.columns(2)
-                            with icols[0]:
-                                st.markdown("**股價反應（歷史慣例）**")
-                                st.error(impact["stock_reaction"])
-                                st.markdown("**潛在營收影響**")
-                                st.error(impact["revenue_impact"])
-                            with icols[1]:
-                                st.markdown("**主要風險**")
-                                st.warning(impact["risk_note"])
-                                st.markdown("**估算信心度**")
-                                st.caption(impact["confidence"])
+                        st.caption(f"⚠️ {impact['emoji']} 「{impact['title']}」類消息要注意：{impact['risk_note']}")
 
     # ── All news list ─────────────────────────────────────────────────────────
     st.markdown("---")
@@ -1984,6 +1951,7 @@ def _analyze_one_stock(stock_id: str, period: str = None, limit_up_info=None,
             "horizon_tech": {k: v["score"] for k, v in a["horizon_tech"].items()},
             "above_ma120": a.get("above_ma120"),
             "r60": a.get("r60"),
+            "vol60": a.get("vol60"),
             "overheat": a.get("overheat") or {},
             "trend_score": (a.get("trend") or {}).get("score"),
             "trend_pcts": (a.get("trend") or {}).get("percentiles") or {},
@@ -2074,9 +2042,12 @@ def render_smart_screener_page():
             st.markdown("<div style='padding-top:8px;font-size:13px;color:#78909c;'>"
                         "熱門股池不需設流動性門檻</div>", unsafe_allow_html=True)
     with uc3:
-        # 預設 30 名。⚠️ `n_enrich = min(top_n*2+6, 40)` 已經觸頂，
+        # 預設 10 名 —— 第 9 步的產品決定：策略對照的實證就是取前 10 名量的，
+        # 第 11 名以後沒有實證涵蓋。使用者仍可自己調多。
+        # ⚠️ `n_enrich = min(top_n*2+6, 40)` 在 20 名以上觸頂，
         # 所以顯示 30 名時後面 20 名不會有新聞與目標價（卡片會標「◷ 未深度分析」）。
-        top_n = st.selectbox("顯示前 N 名", [5, 10, 15, 20, 30], index=4)
+        top_n = st.selectbox("顯示前 N 名", [5, 10, 15, 20, 30], index=1,
+                             help="預設前 10 名：策略實證就是取前 10 名量的，第 11 名以後沒有實證涵蓋。")
         # 體質門檻 —— 加掛在**所選策略**上的額外條件（不是另一個策略）。
         # 排序仍由該策略有回測背書的訊號負責，這只是再濾掉體質不合格的。
         # 界線取自 ui.HEALTH_BANDS（基本面分的量表），不要沿用綜合評分的 68/58/48
@@ -2171,6 +2142,11 @@ def render_smart_screener_page():
                     + (f"，門檻 ±{_crit:.2f}）" if _crit else "）"))
         _h60_txt = (f"　持有3個月：<b>{_cmp60['excess']:+.2f}%</b>"
                     f"（t={_cmp60['t']:+.2f}）" if _cmp60 else "")
+        # 對 0050（第 9 步的產品決定）—— 同一批進場日、改買 0050 抱同樣天數
+        _v0050 = [f"持有{_lab}{_t}" for _lab, _t in
+                  (("1個月", vs_0050_text(strategy, 20, bold=False)),
+                   ("3個月", vs_0050_text(strategy, 60, bold=False))) if _t]
+        _0050_txt = ("<br>對照 0050：" + "；".join(_v0050)) if _v0050 else ""
         st.markdown(f"""
 <div style="background:#161b26;border-left:4px solid {ev_v['color']};border-radius:6px;
             padding:10px 14px;margin:6px 0 10px 0;">
@@ -2182,6 +2158,7 @@ def render_smart_screener_page():
     t={_cmp20.get('t', 0):+.2f}
     {_sig_txt}
     {_h60_txt}
+    {_0050_txt}
   </span>
 </div>""", unsafe_allow_html=True)
         if health_bar or pe_bar is not None:
@@ -2224,16 +2201,19 @@ def render_smart_screener_page():
             if sdef["evidence_model"] else {}
         if rs:
             _rs_run = {"official_2005": "2005 年起", "main_3y": "近 3 年"}.get(rs.get("run"), "")
+            # 第 9 步的產品決定（使用者，2026-12-22）：保留，但「量的是舊模型、只是平均」
+            # 要寫在標題與正文最前面，不能藏在句尾的括號裡。
             st.markdown(f"""
 <div style="background:#161b26;border-left:4px solid #78909c;border-radius:6px;
             padding:10px 14px;margin:0 0 10px 0;">
-  <span style="color:#b0bec5;font-weight:700;">
-    📊 在目前的「{regime.get('label', '')}」環境下：
-    同家族模型持有1個月的平均超額 {rs['excess_return']:+.2f}%</span>
-  <span style="color:#cfd8dc;font-size:13px;">
-    （回測裡歸為「{rs['regime_label']}」的 {rs['periods']} 期，{_rs_run}；量的是舊模型
-    「{sdef['evidence_model']}」，**不是本策略現在的定義**；只是分組平均、沒有做顯著性檢定，僅供參考）
-  </span>
+  <div style="color:#b0bec5;font-weight:700;">
+    📊 僅供參考 —— 這不是「{sdef['label']}」的成績</div>
+  <div style="color:#cfd8dc;font-size:13px;margin-top:4px;">
+    · 量的是<b>舊模型「{sdef['evidence_model']}」</b>，它和本策略現在的篩選方式不同。<br>
+    · 只是<b>分組平均、沒有做顯著性檢定</b>：回測期間（{_rs_run}）歸為「{rs['regime_label']}」的
+      {rs['periods']} 期，舊模型持有 1 個月平均超額 {rs['excess_return']:+.2f}%。
+      不能據此說本策略在目前的「{regime.get('label', '')}」環境下比較好或比較差。
+  </div>
 </div>""", unsafe_allow_html=True)
             if rs.get("rule"):
                 st.caption(f"回測裡的盤勢是這樣分的：{rs['rule']}。畫面上方的大盤環境由 App 另外判讀"
@@ -2636,6 +2616,27 @@ def render_smart_screener_page():
             showlegend=False,
         )
         st.plotly_chart(fig_bar, use_container_width=True)
+
+    # ── 資金分配（第 9 步：依波動調整做成選項，畫面寫明實測分不出高下）────────
+    # 只影響呈現，不進 cache_key。比例的算法與回測引擎同一個實作（technical.inv_vol_weights）。
+    if len(display) > 0:
+        _sizing = st.radio(
+            "資金分配", ["每檔一樣多", "依波動調整"], index=0, horizontal=True,
+            key="smart_sizing",
+            help="依波動調整：近 60 個交易日漲跌幅度越大的股票買越少。實測結果見下方說明。")
+        if _sizing == "依波動調整":
+            _w = inv_vol_weights({r["stock_id"]: r.get("vol60") for r in display})
+            _no_vol = [r["stock_id"] for r in display if not r.get("vol60")]
+            st.dataframe(pd.DataFrame([{
+                "名次": i, "代號": r["stock_id"], "名稱": r["company_name"],
+                "近60日每日波動": (f"{r['vol60'] * 100:.1f}%" if r.get("vol60") else "算不出"),
+                "建議比例": f"{_w[r['stock_id']] * 100:.1f}%",
+            } for i, r in enumerate(display, 1)]), hide_index=True, use_container_width=True)
+            if _no_vol:
+                st.caption(f"{'、'.join(_no_vol)} 交易天數不夠、算不出波動，給其他股票的中位數比例。")
+        else:
+            st.caption(f"每檔各 {100 / len(display):.1f}%（共 {len(display)} 檔）。")
+        st.caption(sizing_note())
 
     # Unified dual-score cards
     for rank, r in enumerate(display, 1):
@@ -3214,8 +3215,8 @@ def _render_smart_card(rank, r, strategy, horizon_key=None):
 </div>""", unsafe_allow_html=True)
 
         # 出場條件 —— 使用者要「排序的同時也建議出場」。
-        # 給的是**條件**不是日期；各規則孰優孰劣一律由 portfolio_sim.json 的數字判斷
-        # （所有起始位移的範圍重疊就不分高下），見 ui.exit_plan。
+        # 建議「跌破買進線才賣」，另外兩種當參考（第 9 步的產品決定）；
+        # 實測站不站得住一律由 portfolio_sim.json 的數字判斷，見 ui.exit_plan。
         _xp = exit_plan(r.get("trend_score"), rank=rank)
         if _xp:
             st.caption(_xp)
@@ -3303,8 +3304,8 @@ def render_cross_screen_page():
         )
     with c2:
         top_n = st.number_input("每個策略取前 N 名", min_value=5, max_value=100,
-                                value=30, step=5, key="cross_topn",
-                                help="回測用的是前 20 名；N 調越大交集越多但訊號越稀。")
+                                value=20, step=5, key="cross_topn",
+                                help="預設前 20 名：交集的實證就是各取前 20 名量的；N 調越大交集越多但訊號越稀。")
 
     if len(picked) < 2:
         st.warning("請至少選 2 個策略。")

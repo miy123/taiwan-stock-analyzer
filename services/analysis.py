@@ -16,6 +16,7 @@ from services.stock_data import get_stock_data, get_intraday_price
 from services.technical import (
     calculate_indicators, calculate_technical_score, calculate_horizon_scores,
     analyze_volume_price, calculate_risk_plan, dist_from_ma120, overheat_flag,
+    trailing_vol,
 )
 from services.fundamental import analyze_fundamentals, calculate_fundamental_score
 from services.news import get_all_news, calculate_news_sentiment_score, get_catalysts
@@ -212,6 +213,8 @@ def compute_scores(df, info, financials, stock_id, company_name, as_of_date=None
         # 於是個股／持股頁的 above_ma120 永遠是 None、排序照樣亂跳。
         "above_ma120": dist_from_ma120(df),
         "r60": _r60,
+        # 60 日日報酬標準差：選股頁「依波動調整」的比例用（與 universe 同一個實作）
+        "vol60": trailing_vol(df["Close"]),
         "overheat": overheat,               # 三頁共用的「利多已反映」示警
         # 連續趨勢結構分：全站排序主訊號。單檔頁面對照「上次全市場掃描的分布」
         # 打分，這樣同一檔在個股頁／持股頁／選股頁只會有一個數字。

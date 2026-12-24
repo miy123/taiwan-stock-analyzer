@@ -39,7 +39,7 @@ from services import backtest_engine as be                        # noqa: E402
 from services.backtest_engine import (                             # noqa: E402
     ResearchData, score_grid, simulate, benchmark, perf_summary, max_drawdown,
     LEGACY, SELL_COST, BUY_COST, MIN_HISTORY, min_len_for, GAP_DAY_SHARE, GAP_DAY_MIN, official_guard,
-    survivorship_free, survivorship_note, grid_prices,
+    survivorship_free, survivorship_note, grid_prices, size_weights, VOL_LOOKBACK, VOL_MIN_OBS,
 )
 from services.sector import freeze_industry_map                    # noqa: E402
 from services.strategies import STRATEGIES                         # noqa: E402
@@ -498,6 +498,88 @@ def test_drift_costs():
     wa = 0.5 * 1.1 / 1.05
     close_to(drift["cost"] - buy, (wa - 0.5) * (SELL_COST + BUY_COST) / 100, what="再平衡成本")
     close_to(free["cost"], buy, what="free 只付開倉")
+
+
+def _vol_world(n=120, seed=3):
+    """A 波動小、B 波動大、C 上市晚（前段沒有價格）。"""
+    rng = np.random.default_rng(seed)
+    a = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+    b = 100 * np.cumprod(1 + rng.normal(0, 0.03, n))
+    data = tiny_data({"A": a, "B": b})
+    late = pd.DataFrame({"Open": a[-10:], "Close": a[-10:]}, index=data.common[-10:])
+    data = ResearchData({"A": data.enriched["A"], "B": data.enriched["B"], "C": late})
+    return data, a, b
+
+
+def test_invvol_weights():
+    data, a, b = _vol_world()
+    di = 100
+    ra = pd.Series(a[:di + 1]).pct_change().iloc[-VOL_LOOKBACK:].std(ddof=1)
+    rb = pd.Series(b[:di + 1]).pct_change().iloc[-VOL_LOOKBACK:].std(ddof=1)
+    close_to(data.trailing_vol("A", di), ra, eps=1e-12, what="A 的波動：訊號日（含）以前 60 個報酬")
+    close_to(data.trailing_vol("B", di), rb, eps=1e-12, what="B 的波動")
+    w = size_weights(data, di, ["A", "B"], 0.8, "invvol")
+    close_to(sum(w.values()), 0.8, what="權重加總＝可動的部分")
+    close_to(w["A"] / w["B"], rb / ra, eps=1e-9, what="權重與波動成反比")
+    assert w["A"] > w["B"]
+    eq = size_weights(data, di, ["A", "B"], 1.0, "equal")
+    assert eq == {"A": 0.5, "B": 0.5}
+    # 算不出波動（上市不到 VOL_MIN_OBS 天）：給其他股票倒數的中位數，不丟掉
+    assert data.trailing_vol("C", len(data.common) - 1) is None
+    w3 = size_weights(data, len(data.common) - 1, ["A", "C"], 1.0, "invvol")
+    close_to(w3["A"], 0.5, what="只有一檔算得出時，缺的那檔給同樣的倒數")
+    assert data.trailing_vol("A", VOL_MIN_OBS - 1) is None, "報酬不到 VOL_MIN_OBS 個"
+
+
+def test_invvol_ignores_future():
+    data, a, b = _vol_world()
+    di = 80
+    w0 = size_weights(data, di, ["A", "B"], 1.0, "invvol")
+    a2, b2 = a.copy(), b.copy()
+    rng = np.random.default_rng(11)
+    a2[di + 1:] *= rng.uniform(0.5, 1.5, len(a2) - di - 1)
+    b2[di + 1:] *= rng.uniform(0.9, 1.1, len(b2) - di - 1)
+    d2 = tiny_data({"A": a2, "B": b2})
+    w1 = size_weights(d2, di, ["A", "B"], 1.0, "invvol")
+    same(w0, w1, "invvol 權重不能看訊號日之後的價格")
+
+
+def test_invvol_equals_equal_when_vols_match():
+    # 兩檔報酬序列相同（波動相同）→ invvol 與等權的模擬逐位元相近
+    rng = np.random.default_rng(5)
+    r = rng.normal(0, 0.02, 100)
+    x = 100 * np.cumprod(1 + r)
+    data = tiny_data({"A": x, "B": x * 2})
+    g = [30, 50, 70, 99]
+    bk = [entry(["A", "B"], {"A": x[i], "B": 2 * x[i]}) for i in g]
+    kw = dict(topn=2, step=1, grid_days=20, execution="close", missing="own", reweight="drift", mark="daily")
+    e = simulate(data, g, bk, sizing="equal", **kw)
+    v = simulate(data, g, bk, sizing="invvol", **kw)
+    close_to(e["eq"], v["eq"], eps=1e-12, what="波動相同時兩種權重一樣")
+    close_to(e["cost"], v["cost"], eps=1e-12, what="成本一樣")
+    # 波動不同時，invvol 第一期就給低波動的比較多
+    data2, a, b = _vol_world()
+    g2 = [70, 90, 110]
+    bk2 = [entry(["A", "B"], {"A": a[i], "B": b[i]}) for i in g2]
+    v2 = simulate(data2, g2, bk2, sizing="invvol", **dict(kw, mark="grid"))
+    w = size_weights(data2, 70, ["A", "B"], 1.0, "invvol")
+    r0 = w["A"] * (a[90] / a[70] - 1) + w["B"] * (b[90] / b[70] - 1)
+    close_to(v2["rets"][0], (1 - BUY_COST / 100) * (1 + r0) - 1, eps=1e-12, what="第一段依波動倒數加權")
+
+
+def test_app_vol_matches_engine():
+    # App（technical.trailing_vol，只拿到截至今天的日線）與引擎（訊號日 di）必須是同一個數字，
+    # 選股頁的「建議比例」才是回測量過的那個做法
+    from services.technical import trailing_vol, inv_vol_weights
+    data, a, b = _vol_world()
+    for di in (VOL_MIN_OBS, 60, 100, len(data.common) - 1):
+        for code, x in (("A", a), ("B", b)):
+            close_to(trailing_vol(pd.Series(x[:di + 1])), data.trailing_vol(code, di),
+                     eps=1e-12, what=f"{code}@{di} App 與引擎的波動")
+        same(inv_vol_weights({c: data.trailing_vol(c, di) for c in ("A", "B")}),
+             size_weights(data, di, ["A", "B"], 1.0, "invvol"), f"比例@{di}")
+    assert trailing_vol(pd.Series(a[:VOL_MIN_OBS])) is None, "報酬不到 VOL_MIN_OBS 個"
+    assert inv_vol_weights({"A": None, "B": None}) == {"A": 0.5, "B": 0.5}, "都算不出就平均分"
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -1154,7 +1236,11 @@ def test_invalid_combinations_raise():
            # reweight=None 曾經被當成 drift，繞過 missing='drop' 的防呆
            lambda: simulate(data, grid, book, execution="close", missing="drop", reweight=None,
                             mark="grid"),
-           lambda: min_len_for("today", 320)]
+           lambda: min_len_for("today", 320),
+           lambda: simulate(data, grid, book, sizing="kelly"),
+           # free 每個網格點都免費重設成等權，invvol 在那裡沒有意義
+           lambda: simulate(data, grid, book, execution="close", missing="own", reweight="free",
+                            mark="grid", sizing="invvol")]
     for i, f in enumerate(bad):
         try:
             f()

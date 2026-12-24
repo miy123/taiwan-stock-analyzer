@@ -214,7 +214,7 @@ taiwan-stock-analyzer/
     ├── evidence.py             # 回測實證資料載入（供 App 顯示策略勝率）
     ├── portfolio.py            # 持股儲存與損益計算
     ├── limit_up.py             # 漲停股偵測
-    ├── catalyst_impact.py      # 催化劑影響估算
+    ├── catalyst_impact.py      # 新聞事件類型的風險提醒（不給數字）
     ├── article_fetch.py        # 新聞內文擷取
     └── watchlist.py            # 自選股存取
 ```
