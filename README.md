@@ -193,6 +193,8 @@ taiwan-stock-analyzer/
 ├── BACKTEST_FINDINGS.md        # 2026-09 以前的回測紀錄（歷史；現況見 CLAUDE.md）
 ├── backtest_research.py        # 多期滾動回測研究程式
 ├── backtest_results.json       # 回測結果（App 直接讀取顯示）
+├── forward_log.py              # 向前紀錄：每週記下選股結果、每季評估（python3 forward_log.py --help）
+├── forward_log.jsonl           # 向前紀錄本身（只能往後加，要提交）
 ├── requirements.txt
 ├── .streamlit/config.toml      # 深色主題、預設 port
 ├── watchlist.json              # 自選股（自動產生）
@@ -212,6 +214,7 @@ taiwan-stock-analyzer/
     ├── potential.py            # 潛力（潛伏股）評分
     ├── recommendation.py       # 建議生成與理由
     ├── evidence.py             # 回測實證資料載入（供 App 顯示策略勝率）
+    ├── forward_log.py          # 向前紀錄的協定、記錄與評估
     ├── portfolio.py            # 持股儲存與損益計算
     ├── limit_up.py             # 漲停股偵測
     ├── catalyst_impact.py      # 新聞事件類型的風險提醒（不給數字）

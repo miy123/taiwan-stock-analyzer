@@ -262,6 +262,17 @@ def _do_download(codes, period, chunk, progress_cb, suffix_of):
     return frames
 
 
+def view_filter(rows, min_turnover, exclude_otc):
+    """
+    掃描結果 → 選股頁實際拿來選的那一批：成交金額達門檻（缺值放行）、可選擇排除上櫃。
+    記憶體過濾、不重掃（見 scan_universe 的說明）。選股頁與向前紀錄（services/forward_log）共用。
+    """
+    out = [r for r in rows if (r.get("turnover") or 0) >= min_turnover or r.get("turnover") is None]
+    if exclude_otc:
+        out = [r for r in out if r.get("exchange") != "TPEX"]
+    return out
+
+
 def scan_universe(min_turnover=1e7, period="2y", progress_cb=None, include_otc=True):
     """
     Score EVERY liquid listed stock on the bulk-available dimensions.

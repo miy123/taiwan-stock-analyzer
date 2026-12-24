@@ -190,6 +190,16 @@ def record(script, cells, config=None, argv=None, snapshot=None, outputs=(), sou
         "note": note,
         "cells": list(cells),
     }
+    return append_entry(entry, path)
+
+
+def append_entry(entry, path):
+    """
+    把一筆接到 `path` 的雜湊鏈後面（補上 seq／prev／hash）並回傳。鎖住檔案寫，結尾壞掉就丟 LedgerError。
+    試驗紀錄簿與向前紀錄（services/forward_log）共用這一份：鏈怎麼接只有一個實作，`verify()` 才驗得了兩邊。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:

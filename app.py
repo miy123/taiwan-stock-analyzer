@@ -19,7 +19,7 @@ from services.fundamental import analyze_fundamentals
 from services.news import get_all_news, calculate_news_sentiment_score, get_catalysts
 from services.recommendation import _action_for as _action_for_score
 from services.stock_lookup import resolve_query, display_name, resolve_company_name
-from services.universe import scan_universe
+from services.universe import scan_universe, view_filter as universe_view_filter
 from services.evidence import (
     meta as ev_meta,
     run_periods as ev_run_periods,
@@ -77,7 +77,8 @@ from services.catalyst_impact import get_catalyst_impact
 from services.sector import peer_pe as _peer_pe
 from services.fin_history import trend as _fin_trend, stats as _fin_stats
 from services.article_fetch import fetch_article_excerpt
-from services.limit_up import get_limit_up_stocks
+from services.limit_up import get_limit_up_stocks, merge_today as merge_today_limit_up
+from services.forward_log import record_quietly as forward_record_quietly, data_date_of as forward_data_date
 from services.watchlist import (
     load_watchlist, is_in_watchlist, add_to_watchlist,
     remove_from_watchlist, update_watchlist_name,
@@ -2360,22 +2361,19 @@ def render_smart_screener_page():
         # yfinance 的日線落後當日盤中，證交所／櫃買的今日清單才是 ground truth，
         # 而且只有它有當日漲幅與正確的交易所別。
         try:
-            lu_map = {x["stock_id"]: x for x in get_limit_up_stocks(top_n=30)}
-            for row in results_all:
-                lu = lu_map.get(row.get("stock_id"))
-                if not lu:
-                    continue
-                _ago = row.get("last_days_ago")
-                _ago = 999 if _ago is None else _ago
-                row.update({
-                    "is_limit_up": True,
-                    "limit_up_pct": lu.get("change_pct"),
-                    # 取較強／較近的一邊：掃描看得到完整 15 天，今日清單看得到今天
-                    "max_streak": max(lu.get("max_streak", 0) or 0,
-                                      row.get("max_streak", 0) or 0),
-                    "last_days_ago": min(lu.get("last_days_ago", 999) or 999, _ago),
-                    "exchange": lu.get("exchange") or row.get("exchange"),
-                })
+            _lu_today = get_limit_up_stocks(top_n=30)
+        except Exception:
+            _lu_today = []
+        merge_today_limit_up(results_all, _lu_today)
+
+        # 向前紀錄（第 10 步）：用協定固定的條件記下這一輪掃描的前 10 名，之後拿真的走勢評估。
+        # 記的是掃描那一輪（還沒深度分析），與 `python3 forward_log.py record` 同一份程式；
+        # 寫不進去只警告，不影響選股頁。
+        try:
+            _fwd_rows = merge_today_limit_up([dict(r) for r in rows], _lu_today)
+            _fwd_adj = (get_market_regime() or {}).get("threshold_adj", 0)
+            forward_record_quietly(_fwd_rows, forward_data_date(_frames), source="app",
+                                   regime_adj=_fwd_adj)
         except Exception:
             pass
 
@@ -2452,11 +2450,8 @@ def render_smart_screener_page():
     otc_in_scan = sum(1 for r in results if r.get("exchange") == "TPEX")
     if full_market and results:
         _bar_to = min_turnover_yi * 1e8
-        results = [r for r in results
-                   if (r.get("turnover") or 0) >= _bar_to or r.get("turnover") is None]
+        results = universe_view_filter(results, _bar_to, exclude_otc)
         st.session_state[cache_key + "_liq"] = _bar_to
-        if exclude_otc:
-            results = [r for r in results if r.get("exchange") != "TPEX"]
         st.session_state[cache_key + "_exotc"] = exclude_otc
     if not results and _had_cache:
         st.warning(

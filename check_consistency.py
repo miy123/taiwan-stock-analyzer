@@ -553,7 +553,11 @@ def check_ledger():
     sys.path.insert(0, str(ROOT))
     from services import trial_ledger as tl
     _ok, problems = tl.verify(ROOT / tl.LEDGER_NAME)
-    return problems + tl.history_problems(ROOT)
+    problems = problems + tl.history_problems(ROOT)
+    # 向前紀錄（第 10 步）同一套雜湊鏈與 git 保護：選股當下記的東西，事後不能改
+    fwd = "forward_log.jsonl"
+    _ok, fp = tl.verify(ROOT / fwd)
+    return problems + [f"{fwd}：{p}" for p in fp + tl.history_problems(ROOT, name=fwd)]
 
 
 def main():
@@ -608,7 +612,7 @@ def main():
         print("  ✅ 沒有寫死的門檻數字")
 
     print("\n" + "=" * 78)
-    print("檢查 5：試驗紀錄簿是否只往後加（雜湊鏈、已提交的部分沒被改）")
+    print("檢查 5：試驗紀錄簿與向前紀錄是否只往後加（雜湊鏈、已提交的部分沒被改）")
     print("=" * 78)
     lhits = check_ledger()
     if lhits:

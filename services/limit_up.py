@@ -347,3 +347,27 @@ def get_limit_up_stocks(top_n: int = 30, min_streak: int = MIN_STREAK) -> list:
         reverse=True,
     )
     return results[:top_n]
+
+
+def merge_today(rows, today):
+    """
+    把「今日確認漲停」清單（`get_limit_up_stocks()` 的結果）疊到全市場掃描的 rows 上（就地修改）。
+    掃描用 2 年日線算好了連日漲停，但 yfinance 的日線落後當日盤中；證交所／櫃買的今日清單才是
+    ground truth，而且只有它有當日漲幅與正確的交易所別。取較強／較近的一邊。
+    選股頁與向前紀錄（services/forward_log）共用這一份。
+    """
+    lu_map = {x["stock_id"]: x for x in (today or [])}
+    for row in rows:
+        lu = lu_map.get(row.get("stock_id"))
+        if not lu:
+            continue
+        _ago = row.get("last_days_ago")
+        _ago = 999 if _ago is None else _ago
+        row.update({
+            "is_limit_up": True,
+            "limit_up_pct": lu.get("change_pct"),
+            "max_streak": max(lu.get("max_streak", 0) or 0, row.get("max_streak", 0) or 0),
+            "last_days_ago": min(lu.get("last_days_ago", 999) or 999, _ago),
+            "exchange": lu.get("exchange") or row.get("exchange"),
+        })
+    return rows
